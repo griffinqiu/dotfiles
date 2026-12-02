@@ -86,5 +86,14 @@ alias claude='surge-proxied claude'
 alias claude2='CLAUDE_CONFIG_DIR="$HOME/.claude-second" surge-proxied claude'
 alias codex='https_proxy=http://127.0.0.1:6152 http_proxy=http://127.0.0.1:6152 all_proxy=socks5://127.0.0.1:6153 command codex'
 
+if [[ $OSTYPE == darwin* ]]; then
+  cswap() {
+    local login_keychain="$HOME/Library/Keychains/login.keychain-db"
+    security show-keychain-info "$login_keychain" >/dev/null 2>&1 ||
+      security unlock-keychain "$login_keychain" || return
+    command cswap "$@"
+  }
+fi
+
 # Machine-local aliases; stays out of this repository.
 [[ -f ~/.aliases.local ]] && source ~/.aliases.local

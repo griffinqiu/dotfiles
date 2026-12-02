@@ -40,9 +40,10 @@ from zoneinfo import ZoneInfo
 
 
 # (uncached input, cached input, output), USD per 1M tokens. First-party
-# standard API prices, not subscription charges. Updated 2026-10-05.
+# standard API prices, not subscription charges. Updated 2026-11-28.
 # https://platform.claude.com/docs/en/about-claude/pricing
 CLAUDE_API_PRICING = {
+    "claude-fable-5-2": (8.00, 0.20, 40.00),
     "claude-fable-5-1": (10.00, 0.25, 50.00),
     "claude-fable-5": (10.00, 1.00, 50.00),
     "claude-mythos-5-1": (10.00, 0.25, 50.00),
@@ -55,12 +56,21 @@ CLAUDE_API_PRICING = {
     "claude-sonnet-5-5": (2.00, 0.20, 10.00),
     "claude-sonnet-5": (2.00, 0.20, 10.00),
     "claude-sonnet-4-6": (3.00, 0.30, 15.00),
+    "claude-haiku-5-5": (0.10, 0.01, 0.50),
     "claude-haiku-4-5": (1.00, 0.10, 5.00),
+}
+
+# Models whose whole request is priced higher once its prompt (input, cache reads
+# and cache writes) passes a threshold: (threshold, (input, cached input, output)).
+CLAUDE_LONG_PROMPT_PRICING = {
+    "claude-haiku-5-5": (100_000, (0.50, 0.05, 2.50)),
 }
 
 # (uncached input, cached input, output), USD per 1M tokens.
 # https://developers.openai.com/api/docs/pricing
 CODEX_API_PRICING = {
+    "gpt-6.2-astra": (8.00, 0.40, 40.00),
+    "gpt-6.2-sol": (2.00, 0.10, 10.00),
     "gpt-6-astra": (10.00, 1.00, 50.00),
     "gpt-6.1-sol": (2.00, 0.10, 10.00),
     "gpt-6-sol": (2.00, 0.20, 10.00),
@@ -231,6 +241,13 @@ def claude_api_cost(model, counts):
     price = resolve_from(CLAUDE_API_PRICING, model)
     if price is None:
         return 0.0
+    long_prompt = resolve_from(CLAUDE_LONG_PROMPT_PRICING, model)
+    if long_prompt is not None:
+        threshold, long_price = long_prompt
+        prompt = (counts["input"] + counts["cache_read"] + counts["cache_write_5m"]
+                  + counts["cache_write_1h"])
+        if prompt > threshold:
+            price = long_price
     input_price, cached_price, output_price = price
     return (
         counts["input"] / 1e6 * input_price

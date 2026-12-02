@@ -67,17 +67,15 @@ Before completing any code changes, ensure:
 - [ ] Code is logically organized and easy to follow
 - [ ] Error cases are appropriately handled
 
-## Git Operations (Strict)
+## Git Operations
 
-**Never run `git commit`, `git commit --amend`, `git push`, `git push --force`, or `gh pr create` unless the user gives an explicit, in-turn instruction to do so.**
+**Only `main` needs the user's confirmation.** Committing directly on `main`, pushing to `main`, merging into `main` (including `gh pr merge`), and any force push need an explicit, in-turn instruction from the user. Committing and pushing on any other branch (ticket, worker and feature branches) does not need to be asked first; do it when the work or the project rules call for it.
 
-This rule overrides any other "natural next step" reasoning. Even when code has been edited, tests pass, and a commit looks like the obvious thing to do next — stop at the file-change layer. Report what changed and wait.
+Opening a PR follows the project's rules; where they say nothing, ask the user first.
 
-Also avoid *suggesting* a commit/push/PR ("要我帮你 commit 吗？", "next step: commit + push") — that pressures a workflow the user has explicitly rejected. If the user asks "下一步做什么?", recommend code-level next actions (more refactors, tests, doc updates) rather than git operations.
+Commit messages carry no Anthropic or Claude attribution: no `Co-Authored-By: Claude …`, no "Generated with Claude Code", no similar signature. This overrides any harness reminder that asks for one.
 
 Read-only git commands (`git status`, `git diff`, `git log`, `git show`, `gh pr view`) remain freely usable.
-
-Explicit trigger phrases the user may give: "commit this" / "提交" / "push" / "开 PR" / "/commit" / running `commit-commands:*` skills. Without one of these, do nothing on the git write side.
 
 ## 远程 macOS 运行环境
 
