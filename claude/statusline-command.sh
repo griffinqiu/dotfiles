@@ -1,7 +1,7 @@
 #!/bin/bash
 # Claude Code statusLine - lualine flat style, everforest dark
 
-read -r -d '' input </dev/stdin
+input=$(cat)
 
 eval "$(echo "$input" | jq -r '
   "cwd=" + (.workspace.current_dir // .cwd | @sh),
