@@ -13,13 +13,13 @@
 # prefix so prefix+1..9 switching stays predictable (Herdr shows no indices).
 #
 # "agent NAME" opens a tab running that agent at the end of its group; agent
-# groups follow the console tab in AGENT_GROUPS order (claude tabs, then codex).
+# groups follow the console tab in AGENT_GROUPS order (claude, codex, then agy).
 # With none of those tabs present, the agent tab goes at the end.
 
 set -euo pipefail
 
 AGENT_ANCHOR_GROUP=console
-AGENT_GROUPS=(claude codex)
+AGENT_GROUPS=(claude codex agy)
 
 usage() {
   printf 'usage: herdr-smart-tab <before|after|first|last> [--focus|--no-focus]\n' >&2

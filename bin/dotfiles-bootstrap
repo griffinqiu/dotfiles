@@ -9,6 +9,7 @@ TPM_REV=99469c4a9b1ccf77fade25842dc7bafbc8ce9946
 GRUVBOX_REV=5d15b2765f59754d7ac263c88a0f6e3e58124951
 CLAUDE_INSTALLER_URL=https://claude.ai/install.sh
 CODEX_INSTALLER_URL=https://chatgpt.com/codex/install.sh
+AGY_INSTALLER_URL=https://antigravity.google/cli/install.sh
 MISE_INSTALLER_URL=https://mise.run
 
 usage() {
@@ -364,8 +365,16 @@ install_standalone_cli() {
   esac
   # With the install directory already on PATH, the installers leave the
   # RCM-linked shell profiles untouched.
-  PATH="$cli_bin_dir:$PATH" CODEX_NON_INTERACTIVE=1 \
-    "$installer_shell" "$bootstrap_tmp/install.sh"
+  if [ "$cli_command" = agy ]; then
+    # agy's installer always invokes `agy install`, which appends to an
+    # existing ~/.zshrc even when ~/.local/bin is already on PATH.
+    mkdir -p "$bootstrap_tmp/home"
+    HOME="$bootstrap_tmp/home" PATH="$cli_bin_dir:$PATH" \
+      "$installer_shell" "$bootstrap_tmp/install.sh" --dir "$cli_bin_dir"
+  else
+    PATH="$cli_bin_dir:$PATH" CODEX_NON_INTERACTIVE=1 \
+      "$installer_shell" "$bootstrap_tmp/install.sh"
+  fi
   rm -rf -- "$bootstrap_tmp"
   bootstrap_tmp=
   [ -x "$cli_bin_dir/$cli_command" ] ||
@@ -410,7 +419,7 @@ if $run_packages; then
   # Resolved after the package step, which is what installs curl on Linux.
   curl_bin=${DOTFILES_CURL_BIN:-$(command -v curl || true)}
   [ -n "$curl_bin" ] && [ -x "$curl_bin" ] ||
-    die 'curl is required to install Mise, Claude Code, and Codex'
+    die 'curl is required to install Mise, Claude Code, Codex, and Antigravity CLI'
   $is_linux && install_standalone_cli mise "$MISE_INSTALLER_URL" /bin/sh
 fi
 
@@ -614,6 +623,7 @@ fi
 if $run_packages; then
   install_standalone_cli claude "$CLAUDE_INSTALLER_URL" /bin/bash
   install_standalone_cli codex "$CODEX_INSTALLER_URL" /bin/sh
+  install_standalone_cli agy "$AGY_INSTALLER_URL" /bin/bash
 fi
 
 if $run_links; then

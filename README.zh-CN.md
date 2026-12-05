@@ -34,7 +34,7 @@ Bootstrap发现不是zsh时会提示，但不会替你修改。
 
 | 组件 | 职责 |
 |---|---|
-| `packages` | 通过核心`Brewfile`（macOS）或`Linuxfile`（Linux）安装缺失项，不升级已有软件包；安装缺失的固定Git依赖；缺少Claude Code、Codex（Linux上还有Mise）时用官方安装脚本安装 |
+| `packages` | 通过核心`Brewfile`（macOS）或`Linuxfile`（Linux）安装缺失项，不升级已有软件包；安装缺失的固定Git依赖；缺少Claude Code、Codex、Antigravity CLI（Linux上还有Mise）时用官方安装脚本安装 |
 | `links` | 安全迁移受保护路径，通过RCM/`rcup`建立或刷新链接，再清理源文件已从本checkout删除的链接 |
 | `runtimes` | 按`config/mise/config.toml`和`config/mise/mise.lock`安装精确版本 |
 | `plugins` | 从lockfile恢复Neovim插件，并安装缺失的tmux插件 |
@@ -58,8 +58,8 @@ shell需要的`en_US.UTF-8` locale。只适用于macOS的shell设置——Keycha
 Oh My Zsh的`macos`插件——在Linux上会自动关闭。代理别名在两个平台上都生效，
 两边的代理监听同样的本地端口。
 
-Bootstrap是普通的`sh`脚本，用不到这些别名。如果claude.ai、chatgpt.com或GitHub
-需要走代理，请显式传入；curl、Mise和Git都会读取它：
+Bootstrap是普通的`sh`脚本，用不到这些别名。如果claude.ai、chatgpt.com、
+antigravity.google或GitHub需要走代理，请显式传入；curl、Mise和Git都会读取它：
 
 ```sh
 https_proxy=http://127.0.0.1:6152 http_proxy=http://127.0.0.1:6152 ./bin/dotfiles-bootstrap

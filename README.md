@@ -35,7 +35,7 @@ With no options, Bootstrap runs the following components in order:
 
 | Component | Responsibility |
 |---|---|
-| `packages` | Install missing items from the core `Brewfile` (macOS) or `Linuxfile` (Linux) without upgrading existing packages; install missing pinned Git dependencies; install Claude Code and Codex (and Mise on Linux) with their official installers when missing |
+| `packages` | Install missing items from the core `Brewfile` (macOS) or `Linuxfile` (Linux) without upgrading existing packages; install missing pinned Git dependencies; install Claude Code, Codex, and Antigravity CLI (and Mise on Linux) with their official installers when missing |
 | `links` | Safely migrate protected paths, create or refresh links through RCM/`rcup`, then prune links whose source this checkout no longer has |
 | `runtimes` | Install exact versions from `config/mise/config.toml` and `config/mise/mise.lock` |
 | `plugins` | Restore Neovim plugins from the lockfile and install missing tmux plugins |
@@ -62,8 +62,8 @@ macOS-only shell settings — the Keychain credential helper and the Oh My Zsh
 platforms, which run their proxy on the same local ports.
 
 Bootstrap is a plain `sh` script and does not see those aliases. Where
-claude.ai, chatgpt.com, or GitHub need the proxy, pass it explicitly; curl,
-Mise, and Git all honor it:
+claude.ai, chatgpt.com, antigravity.google, or GitHub need the proxy, pass it
+explicitly; curl, Mise, and Git all honor it:
 
 ```sh
 https_proxy=http://127.0.0.1:6152 http_proxy=http://127.0.0.1:6152 ./bin/dotfiles-bootstrap

@@ -121,6 +121,12 @@ command = '"${HOME}/dotfiles/bin/herdr-smart-tab" agent codex'
 description = "new Codex tab in the codex group"
 
 [[keys.command]]
+key = "prefix+y"
+type = "shell"
+command = '"${HOME}/dotfiles/bin/herdr-smart-tab" agent agy'
+description = "new Antigravity tab in the agy group"
+
+[[keys.command]]
 key = "prefix+shift+x"
 type = "shell"
 command = '"${HOME}/dotfiles/bin/herdr-smart-tab" close-tab'

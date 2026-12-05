@@ -209,7 +209,7 @@ else
 fi
 # shellcheck disable=SC2086 # Both lists are space-separated command names.
 for required_command in \
-  git git-lfs rcup lsrc bash bun claude codex diff-so-fancy fd fzf gawk \
+  git git-lfs rcup lsrc agy bash bun claude codex diff-so-fancy fd fzf gawk \
   gh glab herdr jq lazygit mise nvim rg shellcheck shfmt stylua tmux \
   ctags uv bootmux op $platform_commands; do
   check_command "$required_command"

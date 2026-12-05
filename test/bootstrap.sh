@@ -170,6 +170,7 @@ done
 case "$argument" in
   https://claude.ai/install.sh) agent_command=claude ;;
   https://chatgpt.com/codex/install.sh) agent_command=codex ;;
+  https://antigravity.google/cli/install.sh) agent_command=agy ;;
   https://mise.run) agent_command=mise ;;
   *) exit 22 ;;
 esac
@@ -177,13 +178,30 @@ if [ "${TEST_CURL_BLOCKED:-0}" = 1 ]; then
   printf '%s\n' '<!DOCTYPE html><title>App unavailable in region</title>' >"$output"
   exit 0
 fi
-cat >"$output" <<INSTALLER
+if [ "$agent_command" = agy ]; then
+  cat >"$output" <<'INSTALLER'
+#!/bin/sh
+target_dir="$HOME/.local/bin"
+if [ "${1:-}" = --dir ] && [ -n "${2:-}" ]; then
+  target_dir=$2
+fi
+if [ -f "$HOME/.zshrc" ]; then
+  printf '\n# Added by Antigravity CLI installer\n' >>"$HOME/.zshrc"
+fi
+printf 'installer:agy:path=%s:dir=%s\n' "${PATH%%:*}" "$target_dir" >>"$TEST_LOG"
+mkdir -p "$target_dir"
+: >"$target_dir/agy"
+chmod +x "$target_dir/agy"
+INSTALLER
+else
+  cat >"$output" <<INSTALLER
 #!/bin/sh
 printf 'installer:%s:path=%s:non-interactive=%s\n' $agent_command "\${PATH%%:*}" "\${CODEX_NON_INTERACTIVE:-}" >>"\$TEST_LOG"
 mkdir -p "\$HOME/.local/bin"
 : >"\$HOME/.local/bin/$agent_command"
 chmod +x "\$HOME/.local/bin/$agent_command"
 INSTALLER
+fi
 EOF
 
 chmod +x \
@@ -351,6 +369,7 @@ run_real_nvim_plugins() {
 : >"$test_log"
 mkdir -p "$test_tmp/home/.codex"
 : >"$test_tmp/home/.codex/AGENTS.md"
+printf '%s\n' '# existing zshrc' >"$test_tmp/home/.zshrc"
 run_bootstrap --optional >/dev/null
 grep -Fqx "brew:bundle install --no-upgrade --file $repo_root/Brewfile" "$test_log" ||
   fail 'default bootstrap must install core without upgrading'
@@ -387,16 +406,25 @@ for agent_command in claude codex; do
   [ -x "$agent_bin_dir/$agent_command" ] ||
     fail "bootstrap must leave $agent_command in ~/.local/bin"
 done
+grep -Fqx "installer:agy:path=$agent_bin_dir:dir=$agent_bin_dir" "$test_log" ||
+  fail 'bootstrap must run the official agy installer with --dir ~/.local/bin'
+[ -x "$agent_bin_dir/agy" ] ||
+  fail 'bootstrap must leave agy in ~/.local/bin'
+[ "$(cat "$test_tmp/home/.zshrc")" = '# existing zshrc' ] ||
+  fail 'agy installer must not modify existing shell profiles in HOME'
+rm -f "$test_tmp/home/.zshrc"
 grep -Eq '^curl:-fsSL -o .+/install\.sh https://claude\.ai/install\.sh$' \
   "$test_log" || fail 'bootstrap must download the Claude Code installer'
 grep -Eq '^curl:-fsSL -o .+/install\.sh https://chatgpt\.com/codex/install\.sh$' \
   "$test_log" || fail 'bootstrap must download the Codex installer'
+grep -Eq '^curl:-fsSL -o .+/install\.sh https://antigravity\.google/cli/install\.sh$' \
+  "$test_log" || fail 'bootstrap must download the Antigravity CLI installer'
 brew_line=$(grep -n '^brew:bundle' "$test_log" | sed -n '1s/:.*//p')
 first_installer_line=$(grep -n '^installer:' "$test_log" | sed -n '1s/:.*//p')
 [ "$brew_line" -lt "$first_installer_line" ] && \
   [ "$first_installer_line" -lt "$rcup_line" ] ||
   fail 'agent installers must run after Homebrew and before links'
-pass 'packages installs Claude Code and Codex with their official installers'
+pass 'packages installs Claude Code, Codex, and Antigravity CLI with their official installers'
 
 : >"$test_log"
 run_bootstrap --only packages >/dev/null
@@ -1077,6 +1105,10 @@ if grep -q '^brew' "$test_log"; then
 fi
 grep -Fqx "installer:mise:path=$linux_home/.local/bin:non-interactive=1" \
   "$test_log" || fail 'Linux bootstrap must install the standalone Mise'
+grep -Fqx "installer:agy:path=$linux_home/.local/bin:dir=$linux_home/.local/bin" \
+  "$test_log" || fail 'Linux bootstrap must install Antigravity CLI'
+[ -x "$linux_home/.local/bin/agy" ] ||
+  fail 'Linux bootstrap must leave agy in ~/.local/bin'
 grep -Eq '^curl:-fsSL -o .+/install\.sh https://mise\.run$' "$test_log" ||
   fail 'Linux bootstrap must download the official Mise installer'
 grep -Fqx 'mise:install --locked -y' "$test_log" ||
