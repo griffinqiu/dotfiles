@@ -46,6 +46,8 @@ alias ips="ifconfig -a | grep -o 'inet6\? \(addr:\)\?\s\?\(\(\([0-9]\+\.\)\{3\}[
 # Pretty print the path
 alias path='echo $PATH | tr -s ":" "\n"'
 
+alias lg='lazygit'
+
 # Tmux Plugins
 alias tmux_plugins_install="~/.tmux/plugins/tpm/bin/install_plugins"
 alias tmux_plugins_update="~/.tmux/plugins/tpm/bin/update_plugins all"
