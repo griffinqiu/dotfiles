@@ -14,6 +14,7 @@
 #
 # "agent NAME" opens a tab running that agent at the end of its group; agent
 # groups follow the console tab in AGENT_GROUPS order (claude tabs, then codex).
+# With none of those tabs present, the agent tab goes at the end.
 
 set -euo pipefail
 
@@ -361,7 +362,7 @@ if [ "$mode" = "agent" ]; then
     || ! new_pane_id="$("$jq_bin" -er '.result.root_pane.pane_id' <<<"$create_response")"; then
     die "Herdr did not return the new tab and pane ids"
   fi
-  if [ "$insert_index" -lt "$position" ]; then
+  if [ "$insert_index" -gt 0 ] && [ "$insert_index" -lt "$position" ]; then
     move_tab "$new_tab_id" "$insert_index"
   fi
   if ! "$herdr_bin" pane run "$new_pane_id" "$agent_name" >/dev/null; then
