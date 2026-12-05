@@ -128,17 +128,17 @@ Oh My Zsh、`zsh-autosuggestions`、`zsh-syntax-highlighting`、TPM和gruvbox
 
 ## Claude Code与Codex
 
-Claude路径是唯一可编辑来源。Codex通过相对符号链接使用相同的指令和可移植skills。
+指令只在`AGENTS.md`中编辑，skills只在Claude路径中编辑；另一个工具通过相对符号链接使用同一份内容。
 
-| 范围 | Claude唯一来源 | Codex引用 |
+| 范围 | 唯一来源 | 引用 |
 |---|---|---|
-| 仓库指令 | `CLAUDE.md` | `AGENTS.md → CLAUDE.md` |
-| 全局个人指令 | `claude/CLAUDE.md` | `codex/AGENTS.md → ../claude/CLAUDE.md` |
-| Neovim指令 | `config/nvim/CLAUDE.md` | `config/nvim/AGENTS.md → CLAUDE.md` |
+| 仓库指令 | `AGENTS.md` | `CLAUDE.md → AGENTS.md` |
+| 全局个人指令 | `codex/AGENTS.md` | `claude/CLAUDE.md → ../codex/AGENTS.md` |
+| Neovim指令 | `config/nvim/AGENTS.md` | `config/nvim/CLAUDE.md → AGENTS.md` |
 | 所有项目可用的skills | `claude/skills/*` | `agents/skills/*`中的相对别名 |
 | 仅本仓库可用的skills | `.claude/skills/*` | `.agents/skills/*`中的相对别名 |
 
-Pi通过`pi/agent/AGENTS.md → ../../claude/CLAUDE.md`读取同一份全局指令，
+Pi通过`pi/agent/AGENTS.md → ../../codex/AGENTS.md`读取同一份全局指令，
 并自行从`~/.agents/skills`发现skills。可共享的`pi/agent/settings.json`和
 `pi/agent/mcp.json`链接到`~/.pi/agent`；凭证、会话和工具自动安装的扩展
 保留在本机。Pi本身在Mise配置中固定版本。
@@ -146,8 +146,6 @@ Pi通过`pi/agent/AGENTS.md → ../../claude/CLAUDE.md`读取同一份全局指�
 RCM把全局层发布到`~/.claude`、`~/.codex`和`~/.agents`；点号目录层只保留在
 当前仓库。`dotfiles-theme`属于仓库本地skill，`claude/skills/gitlab-mr*`则
 刻意保持Claude-only。
-
-`bin/agentsync [--project DIR]`在其他项目中重建同样的拓扑，遇到冲突路径时拒绝操作。
 
 ## 安全与验证
 

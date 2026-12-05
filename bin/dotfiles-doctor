@@ -247,7 +247,7 @@ else
 fi
 
 for helper in \
-  agentsync bundler-search dotfiles-linux-packages dotfiles-prune-links \
+  bundler-search dotfiles-linux-packages dotfiles-prune-links \
   git-default-branch mux replace; do
   if [ -x "$repo_root/bin/$helper" ]; then
     ok "helper executable: bin/$helper"
@@ -403,7 +403,6 @@ check_symlink Pi-settings "$HOME/.pi/agent/settings.json" "$repo_root/pi/agent/s
 check_symlink Pi-MCP "$HOME/.pi/agent/mcp.json" "$repo_root/pi/agent/mcp.json"
 check_symlink Claude-Nvim "$HOME/.config/nvim/CLAUDE.md" "$repo_root/config/nvim/CLAUDE.md"
 check_symlink Codex-Nvim "$HOME/.config/nvim/AGENTS.md" "$repo_root/config/nvim/AGENTS.md"
-check_symlink agentsync "$HOME/.bin/agentsync" "$repo_root/bin/agentsync"
 check_symlink git-default-branch "$HOME/.bin/git-default-branch" "$repo_root/bin/git-default-branch"
 check_symlink mux "$HOME/.bin/mux" "$repo_root/bin/mux"
 
@@ -482,7 +481,6 @@ for shell_file in \
 done
 
 for bash_file in \
-  "$repo_root/bin/agentsync" \
   "$repo_root/bin/bundler-search" \
   "$repo_root/bin/git-ctags" \
   "$repo_root/bin/replace"; do

@@ -139,19 +139,19 @@ when the Mosh connection is still active.
 
 ## Claude Code and Codex
 
-Claude paths are the only editable sources. Codex consumes the same instructions
-and portable skills through relative symbolic links.
+Instructions are edited in `AGENTS.md` files and skills in Claude paths; the
+other tool reaches each through a relative symbolic link.
 
-| Scope | Claude canonical source | Codex reference |
+| Scope | Canonical source | Reference |
 |---|---|---|
-| Repository instructions | `CLAUDE.md` | `AGENTS.md → CLAUDE.md` |
-| Global personal instructions | `claude/CLAUDE.md` | `codex/AGENTS.md → ../claude/CLAUDE.md` |
-| Neovim instructions | `config/nvim/CLAUDE.md` | `config/nvim/AGENTS.md → CLAUDE.md` |
+| Repository instructions | `AGENTS.md` | `CLAUDE.md → AGENTS.md` |
+| Global personal instructions | `codex/AGENTS.md` | `claude/CLAUDE.md → ../codex/AGENTS.md` |
+| Neovim instructions | `config/nvim/AGENTS.md` | `config/nvim/CLAUDE.md → AGENTS.md` |
 | Skills available to every project | `claude/skills/*` | Relative aliases under `agents/skills/*` |
 | Skills private to this repository | `.claude/skills/*` | Relative aliases under `.agents/skills/*` |
 
 Pi reads the same global instructions through
-`pi/agent/AGENTS.md → ../../claude/CLAUDE.md` and discovers skills from
+`pi/agent/AGENTS.md → ../../codex/AGENTS.md` and discovers skills from
 `~/.agents/skills` on its own. Its shareable settings, `pi/agent/settings.json`
 and `pi/agent/mcp.json`, are linked into `~/.pi/agent`; credentials, sessions,
 and tool-installed extensions stay local. Pi itself is pinned in the Mise
@@ -161,9 +161,6 @@ RCM publishes the global layer into `~/.claude`, `~/.codex`, and `~/.agents`;
 the dotted layer remains repository-local. `dotfiles-theme` is
 repository-local, while `claude/skills/gitlab-mr*` intentionally remains
 Claude-only.
-
-`bin/agentsync [--project DIR]` reproduces this topology in another project and
-refuses conflicting paths.
 
 ## Safety and verification
 
