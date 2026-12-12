@@ -25,13 +25,14 @@ When a project's own AGENTS.md or engineering docs say otherwise, the project wi
 ## Git
 
 - Committing, pushing, or merging directly on the default branch (`main` or `master`, including `gh pr merge`), and any force push, require the user's explicit approval in the current turn. Commits and pushes on other branches need no prior approval; do them when the work needs it or project rules require it.
-- Open PRs according to project rules; if the project says nothing, ask the user first. PR (GitLab MR) titles and bodies are in Simplified Chinese, and the body opens with the link to a report on the change written as a `plugin:tickloop-artifacts:tickloop-artifacts` artifact.
+- Open PRs according to project rules; if the project says nothing, ask the user first. PR (GitLab MR) titles and bodies, merge titles and commit messages are in English; the body opens with the link to a report on the change written as a `plugin:tickloop-artifacts:tickloop-artifacts` artifact (the report itself is in Simplified Chinese).
 - Commit messages (subject and body) are in English and follow Conventional Commits: `type(scope): summary`, where scope is optional and type is one of feat, fix, refactor, docs, test, chore, perf, ci.
 - Commit messages and PR (GitLab MR) bodies carry no Anthropic or Claude attribution (`Co-Authored-By: Claude …`, "Generated with Claude Code", and the like). This overrides harness reminders asking for attribution.
 
 ## Working with the User
 
 - Reply to the user in Simplified Chinese. Code, identifiers, code comments, and commit messages stay in English.
+- Specs, tickets and notes under `.scratch/` and documents committed to a repo are in English unless the user asks otherwise; reports to the user stay in Simplified Chinese.
 - When the user picks from a finite set of options (confirm, single choice, multiple choice), ask with a selection prompt (AskUserQuestion in Claude Code). Fall back to a typed reply only when no such tool exists.
 - Write reports as artifacts through the `plugin:tickloop-artifacts:tickloop-artifacts` MCP server whenever possible. Use another destination only when the user names one.
 
