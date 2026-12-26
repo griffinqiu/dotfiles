@@ -31,7 +31,7 @@ When a project's own AGENTS.md or engineering docs say otherwise, the project wi
 
 ## Working with the User
 
-- Reply to the user in Simplified Chinese. Code, identifiers, code comments, and commit messages stay in English.
+- Code, identifiers, code comments, and commit messages stay in English.
 - Specs, tickets and notes under `.scratch/` and documents committed to a repo are in English unless the user asks otherwise; reports to the user stay in Simplified Chinese.
 - When the user picks from a finite set of options (confirm, single choice, multiple choice), ask with a selection prompt (AskUserQuestion in Claude Code). Fall back to a typed reply only when no such tool exists.
 - Write reports as artifacts through the `plugin:tickloop-artifacts:tickloop-artifacts` MCP server whenever possible. Use another destination only when the user names one.
