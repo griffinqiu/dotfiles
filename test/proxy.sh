@@ -4,6 +4,7 @@ set -euo pipefail
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_tmp=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-proxy-test.XXXXXX")
+test_tmp=$(CDPATH= cd -P -- "$test_tmp" && pwd)
 trap 'rm -rf -- "$test_tmp"' EXIT HUP INT TERM
 
 fake_bin=$test_tmp/bin
@@ -13,7 +14,8 @@ root=$test_tmp/root
 log=$test_tmp/log
 output=$test_tmp/output
 environment_file=$home/.config/dotfiles/proxy.sh
-installed_program=$root/usr/local/libexec/dotfiles-proxy-system
+installed_program=$root/etc/dotfiles/dotfiles-proxy-system
+docker_config=$home/.docker/config.json
 PROXY_URL=http://proxy.test:3128
 OTHER_PROXY_URL=http://192.168.1.5:8080
 tests=0
@@ -51,6 +53,17 @@ printf 'sudo %s\n' "$*" >>"$TEST_LOG"
 [ "$1" != -n ] || shift
 exec "$@"
 FAKE
+# The real owner of the test's directories is the tester, not root.
+write_fake ls <<'FAKE'
+#!/bin/sh
+for path do :; done
+if [ "$path" = "${TEST_UNSAFE_DIRECTORY:-}" ]; then
+  printf '%s 0 0 Jan 1 00:00 %s\n' "$TEST_UNSAFE_LISTING" "$path"
+else
+  printf 'drwxr-xr-x 2 0 0 0 Jan 1 00:00 %s\n' "$path"
+fi
+FAKE
+ln -s "$(command -v jq)" "$fake_bin/jq"
 write_fake visudo <<'FAKE'
 #!/bin/sh
 [ -z "${TEST_BAD_RULE:-}" ]
@@ -87,7 +100,15 @@ write_fake orbctl <<'FAKE'
 #!/bin/sh
 [ "$TEST_OS" = Darwin ] || exit 1
 case "$2" in
-  get) cat "$TEST_LOG.orb-$3" 2>/dev/null || printf 'auto\n' ;;
+  get)
+    if [ -e "$TEST_LOG.orb-$3" ]; then
+      cat "$TEST_LOG.orb-$3"
+    elif [ "$3" = network_proxy ]; then
+      printf 'auto\n'
+    else
+      printf '\n'
+    fi
+    ;;
   set)
     printf 'orbctl %s=%s\n' "$3" "$4" >>"$TEST_LOG"
     printf '%s\n' "$4" >"$TEST_LOG.orb-$3"
@@ -123,6 +144,24 @@ pass 'anything but http://host:port or off is refused by both programs'
 grep -q -- '--install' "$output" || fail 'the missing step must be named'
 ! TEST_BAD_RULE=1 run_proxy --install || fail 'a bad sudoers rule must stop the install'
 [ -z "$(find "$root" -type f)" ] || fail 'a bad sudoers rule must install nothing'
+for unsafe_directory in "$root" "$root/etc" "$root/etc/dotfiles"; do
+  mkdir -p "$root/etc/dotfiles"
+  for listing in 'drwxr-xr-x 2 501' 'drwxrwxr-x 2 0' 'drwxr-xrwx 2 0' 'drwxrwxrwt 2 0'; do
+    : >"$log"
+    ! TEST_UNSAFE_DIRECTORY=$unsafe_directory TEST_UNSAFE_LISTING=$listing run_proxy --install ||
+      fail "must refuse $unsafe_directory with $listing"
+    grep -qF "$unsafe_directory " "$output" || fail 'the directory must be named'
+    [ ! -s "$log" ] || fail 'an unsafe directory must stop the install before sudo'
+  done
+done
+rmdir "$root/etc/dotfiles"
+mv "$fake_bin/ls" "$test_tmp/ls"
+! run_proxy --install || fail "the real listing of a user's directory must be refused"
+grep -qF "$root/etc " "$output" || fail 'the directory must be named'
+mv "$test_tmp/ls" "$fake_bin/ls"
+[ -z "$(find "$root" -type f)" ] || fail 'an unsafe directory must install nothing'
+pass 'the root part is not installed below a directory others can change'
+
 run_proxy --install || fail '--install must succeed'
 [ "$(cat "$root/etc/sudoers.d/dotfiles-proxy")" = \
   "$(id -un) ALL=(root) NOPASSWD: $installed_program" ] ||
@@ -171,7 +210,7 @@ if command -v zsh >/dev/null 2>&1; then
       zsh -c 'printf "%s|%s|%s\n" "${https_proxy-}" "${ALL_PROXY-}" "${no_proxy-}"'
   }
   case "$(shell_sees)" in
-    "$PROXY_URL||localhost,127.0.0.1,"*,100.64.0.0/10,*,.ts.net) ;;
+    "$PROXY_URL||localhost,127.0.0.1,"*,100.64.0.0/10,.ts.net,\*.ts.net) ;;
     *) fail "a non-interactive zsh must get the proxy, got: $(shell_sees)" ;;
   esac
   rm "$home/.zshenv"
@@ -200,7 +239,7 @@ grep -qx 'restart docker.service' "$log" || fail 'the missed restart must happen
 pass 'a restart that failed is done by the next run'
 
 run_proxy off || fail 'off must succeed'
-[ -z "$(find "$root/etc" -type f ! -path '*/sudoers.d/*')" ] &&
+[ -z "$(find "$root/etc" -type f ! -path '*/sudoers.d/*' ! -path '*/dotfiles/*')" ] &&
   [ ! -d "$root/etc/systemd/system/docker.service.d" ] ||
   fail "off must leave nothing in /etc: $(find "$root/etc" -type f)"
 if command -v zsh >/dev/null 2>&1; then
@@ -209,20 +248,117 @@ if command -v zsh >/dev/null 2>&1; then
 fi
 pass 'off removes everything'
 
+docker_default() { jq -r ".proxies.default.$1" "$docker_config"; }
+
+run_proxy "$PROXY_URL" || fail 'a proxy must be set'
+[ "$(docker_default httpProxy) $(docker_default httpsProxy)" = "$PROXY_URL $PROXY_URL" ] ||
+  fail 'builds and containers must get the proxy'
+case "$(docker_default noProxy)" in
+  localhost,*,100.64.0.0/10,*) ;;
+  *) fail 'builds and containers must reach private addresses directly' ;;
+esac
+[ -z "$(find "$docker_config" -perm -040)" ] || fail 'the file can hold logins, so it must be private'
+run_proxy off || fail 'off must succeed'
+[ ! -e "$docker_config" ] || fail 'off must remove a file that only held the proxy'
+
+cat >"$docker_config" <<'JSON'
+{
+  "auths": {"registry.test": {"auth": "c2VjcmV0"}},
+  "proxies": {
+    "default": {"ftpProxy": "http://ftp.test:1", "noProxy": "mine.test"},
+    "tcp://other.test": {"httpProxy": "http://other.test:1"}
+  }
+}
+JSON
+cp "$docker_config" "$test_tmp/docker-config-before"
+run_proxy "$PROXY_URL" || fail 'an existing file must be completed'
+case "$(docker_default noProxy)" in
+  mine.test,localhost,*) ;;
+  *) fail 'the direct hosts of others must stay' ;;
+esac
+jq '.auths["second.test"] = {} | .proxies.default.noProxy += ",later.test"' \
+  "$docker_config" >"$test_tmp/docker-config" && cp "$test_tmp/docker-config" "$docker_config"
+run_proxy --check "$PROXY_URL" || fail 'what others add is no difference'
+run_proxy "$OTHER_PROXY_URL" || fail 'another proxy must replace the first'
+[ "$(docker_default httpProxy)" = "$OTHER_PROXY_URL" ] || fail 'the proxy must be replaced'
+run_proxy off || fail 'off must succeed'
+[ "$(jq -S . "$docker_config")" = "$(jq -S '.auths["second.test"] = {} |
+  .proxies.default.noProxy += ",later.test"' "$test_tmp/docker-config-before")" ] ||
+  fail "off must take back only its own part: $(cat "$docker_config")"
+pass 'docker builds and containers get the proxy, and off takes back only that'
+
+jq '.proxies.default.httpProxy = "http://theirs.test:1"' "$test_tmp/docker-config-before" >"$docker_config"
+cp "$docker_config" "$test_tmp/docker-config"
+! run_proxy "$PROXY_URL" || fail 'a proxy written by someone else must stop the run'
+grep -qF "$docker_config" "$output" || fail 'the file must be named'
+run_proxy --check off || fail 'a stopped run must change nothing'
+run_proxy http://127.0.0.1:3128 || fail 'a proxy on this machine must be accepted'
+grep -q 'containers cannot reach' "$output" || fail 'the gap must be told'
+run_proxy off || fail 'off must succeed'
+cmp -s "$docker_config" "$test_tmp/docker-config" || fail 'the proxy of someone else must stay'
+printf 'not json' >"$docker_config"
+! run_proxy "$PROXY_URL" || fail 'a broken file must stop the run'
+run_proxy http://127.0.0.1:3128 && fail 'a broken file must stop the run'
+[ "$(cat "$docker_config")" = 'not json' ] || fail 'a broken file must stay'
+rm "$docker_config"
+run_proxy off || fail 'off must succeed'
+pass 'a docker proxy that is not ours stays, and one containers cannot reach is not given to them'
+
+# httpx, which many Python clients use, refuses to start over an IPv6 network.
+! sh "$scripts/dotfiles-proxy-system" --print-direct-hosts | grep -q ':[^,]*/' ||
+  fail 'an IPv6 network among the direct hosts breaks httpx'
+pass 'the direct hosts hold nothing that breaks a common client'
+
 mv "$test_tmp/orbctl" "$fake_bin/orbctl"
 forget_orbstack
 : >"$log"
 TEST_OS=Darwin run_proxy "$PROXY_URL" || fail 'macOS must succeed'
 grep -qx "orbctl network_proxy=$PROXY_URL" "$log" || fail 'OrbStack must get the proxy'
-grep -q '^orbctl network.proxy.exclude=.*,\.ts\.net' "$log" ||
+grep -q '^orbctl network.proxy.exclude=.*,100\.64\.0\.0/10,\.ts\.net,\*\.ts\.net$' "$log" ||
   fail 'OrbStack must reach the tailnet directly'
+[ ! -e "$docker_config" ] || fail 'OrbStack gives containers the proxy itself'
 grep -qx 'restart system/homebrew.mxcl.tailscale' "$log" || fail 'tailscaled must restart'
 [ ! -e "$root/etc/apt/apt.conf.d/95dotfiles-proxy" ] || fail 'macOS has no apt'
 : >"$log"
 TEST_OS=Darwin run_proxy off || fail 'macOS off must succeed'
 grep -qx 'orbctl network_proxy=auto' "$log" || fail 'OrbStack must return to its default'
 [ ! -e "$root/etc/tailscale" ] || fail 'off must leave nothing for tailscaled'
-rm "$fake_bin/orbctl" "$installed_program"
+grep -q ',\*\.ts\.net$' "$log.orb-network.proxy.exclude" || fail 'off must keep the direct hosts'
+
+for value in "$PROXY_URL" off; do
+  printf 'mine.test,.ts.net\n' >"$log.orb-network.proxy.exclude"
+  ! TEST_OS=Darwin run_proxy --check "$value" || fail '--check must see missing direct hosts'
+  TEST_OS=Darwin run_proxy "$value" || fail "$value must complete the list"
+  grep -q '^mine\.test,\.ts\.net,localhost,.*,\*\.ts\.net$' "$log.orb-network.proxy.exclude" ||
+    fail "the hosts of others must stay: $(cat "$log.orb-network.proxy.exclude")"
+  printf '%s,later.test\n' "$(cat "$log.orb-network.proxy.exclude")" >"$log.orb-new"
+  mv "$log.orb-new" "$log.orb-network.proxy.exclude"
+  TEST_OS=Darwin run_proxy --check "$value" || fail 'a host someone added is no difference'
+done
+pass 'OrbStack keeps the direct hosts with a proxy and without, beside those of others'
+
+printf 'mine.test\n' >"$log.orb-network.proxy.exclude"
+before=$(find "$home" "$root" -type f -exec cksum {} + | sort)
+! TEST_OS=Darwin run_proxy --check --direct-hosts || fail '--check must see missing direct hosts'
+: >"$log"
+TEST_OS=Darwin run_proxy --direct-hosts || fail '--direct-hosts must succeed'
+TEST_OS=Darwin run_proxy --check --direct-hosts || fail 'the list must be complete'
+[ "$(grep -vc '^orbctl network.proxy.exclude=mine.test,localhost,' "$log")" = 0 ] ||
+  fail "only the list may change: $(cat "$log")"
+[ "$(find "$home" "$root" -type f -exec cksum {} + | sort)" = "$before" ] ||
+  fail '--direct-hosts must write no file'
+mv "$fake_bin/orbctl" "$test_tmp/orbctl"
+printf '#!/bin/sh\nexit 1\n' >"$fake_bin/orbctl"
+chmod +x "$fake_bin/orbctl"
+status=0
+TEST_OS=Darwin run_proxy --check --direct-hosts || status=$?
+[ "$status" -eq 2 ] || fail "OrbStack that does not answer is an error, got: $status"
+rm "$fake_bin/orbctl"
+TEST_OS=Darwin run_proxy --direct-hosts && TEST_OS=Darwin run_proxy --check --direct-hosts ||
+  fail 'without OrbStack there is nothing to do'
+pass '--direct-hosts only completes the list of OrbStack'
+
+rm "$installed_program"
 TEST_OS=Darwin run_proxy "$PROXY_URL" ||
   fail 'a Mac without the Homebrew Tailscale needs no root part'
 grep -q 'OrbStack is not installed; skipped' "$output" || fail 'the skip must be told'

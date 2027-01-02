@@ -7,8 +7,13 @@ PATH=$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.orbstack/bin
 export PATH
 
 ENVIRONMENT_FILE=$HOME/.config/dotfiles/proxy.sh
-SYSTEM_PROGRAM=${DOTFILES_SYSTEM_ROOT:-}/usr/local/libexec/dotfiles-proxy-system
+# Not /usr/local, which belongs to the user on many Macs. /etc belongs to root
+# on both systems, and whoever can change it needs no sudoers rule.
+SYSTEM_PROGRAM=${DOTFILES_SYSTEM_ROOT:-}/etc/dotfiles/dotfiles-proxy-system
 SUDOERS_FILE=${DOTFILES_SYSTEM_ROOT:-}/etc/sudoers.d/dotfiles-proxy
+DOCKER_CONFIG_FILE=$HOME/.docker/config.json
+# The proxies this command has put there, one per line; any other is not ours.
+DOCKER_PROXIES_WRITTEN=$HOME/.config/dotfiles/docker-proxies-written
 MACOS_TAILSCALED_PLIST=${DOTFILES_SYSTEM_ROOT:-}/Library/LaunchDaemons/homebrew.mxcl.tailscale.plist
 REACHABILITY_URL=https://github.com
 REACHABILITY_TIMEOUT_SECONDS=20
@@ -18,17 +23,25 @@ ZSHENV_STUB='. "$HOME/.config/dotfiles/proxy.sh" # dotfiles-proxy, until dotfile
 usage() {
   cat <<'USAGE'
 Usage: dotfiles-proxy URL|off
-       dotfiles-proxy --check URL|off
+       dotfiles-proxy --direct-hosts
+       dotfiles-proxy --check URL|off|--direct-hosts
        dotfiles-proxy --install
 
 Sends this machine's traffic through the HTTP proxy at URL (http://host:port),
 or directly with "off": shells (so also Git, Homebrew, and everything else they
-start), apt, Docker, and the Tailscale daemon. localhost, private addresses,
-and the tailnet always stay direct. Running programs keep their old setting,
-except the Docker and Tailscale daemons: a changed value restarts both, and
-with Docker its containers.
+start), apt, Docker with its builds and containers, and the Tailscale daemon.
+localhost, private addresses, and the tailnet always stay direct. Running
+programs keep their old setting, except the Docker and Tailscale daemons: a
+changed value restarts both, and with Docker its containers.
 
-  --check    Exit 1 if applying the value would change anything.
+On Linux, new containers get the proxy as variables from ~/.docker/config.json,
+so a request from one container to another by name goes to the proxy too. A
+proxy on localhost is not given to them, because they cannot reach it.
+
+  --direct-hosts
+             Only add the direct hosts to OrbStack's own list, for a Mac whose
+             proxy is set elsewhere. URL and "off" do this as well.
+  --check    Exit 1 if applying the value would change anything, 2 on errors.
   --install  Install the root-owned part and the sudoers rule that lets this
              user run it without a password. Asks for the sudo password;
              dotfiles-first-step does this on a new machine.
@@ -53,8 +66,30 @@ resolve_script_dir() {
   CDPATH='' cd -P -- "$(dirname -- "$script_path")" && pwd
 }
 
+# Whoever can change one of these directories could swap the program that sudo
+# runs as root without a password.
+require_only_root_can_replace() {
+  checked_directory=$(dirname -- "$1")
+  until [ -d "$checked_directory" ]; do
+    checked_directory=$(dirname -- "$checked_directory")
+  done
+  checked_directory=$(CDPATH='' cd -P -- "$checked_directory" && pwd)
+  while :; do
+    directory_listing=$(ls -ldn -- "$checked_directory")
+    directory_owner=$(printf '%s\n' "$directory_listing" | awk '{ print $3 }')
+    case "$directory_owner $directory_listing" in
+      '0 d'????-??-*) ;;
+      *) die "$checked_directory must belong to root and be writable by root alone, because a program sudo runs without a password goes below it; nothing was installed. It is now: $directory_listing" ;;
+    esac
+    [ "$checked_directory" != / ] || return 0
+    checked_directory=$(dirname -- "$checked_directory")
+  done
+}
+
 install_system_program() {
-  sudo mkdir -p "$(dirname -- "$SYSTEM_PROGRAM")" "$(dirname -- "$SUDOERS_FILE")"
+  require_only_root_can_replace "$SYSTEM_PROGRAM"
+  sudo mkdir -p -m 0755 "$(dirname -- "$SYSTEM_PROGRAM")"
+  sudo mkdir -p "$(dirname -- "$SUDOERS_FILE")"
   sudoers_tmp=$(mktemp "${TMPDIR:-/tmp}/dotfiles-proxy-sudoers.XXXXXX")
   trap 'rm -f -- "$sudoers_tmp"' EXIT
   printf '%s ALL=(root) NOPASSWD: %s\n' "$(id -un)" "$SYSTEM_PROGRAM" >"$sudoers_tmp"
@@ -102,17 +137,104 @@ zshenv_loads_environment() {
   grep -qF '.config/dotfiles/proxy.sh' "$HOME/.zshenv" 2>/dev/null
 }
 
-orbstack_proxy=auto
+# Keeps the hosts others put there; the direct hosts are only ever added.
+# OrbStack documents NO_PROXY format with example.com, .internal, and
+# 10.0.0.0/8 as examples: https://docs.orbstack.dev/docker/network#proxies
+read_orbstack_hosts() {
+  orbstack_hosts=$(orbctl config get network.proxy.exclude) ||
+    die 'cannot read the OrbStack settings'
+  wanted_orbstack_hosts=$orbstack_hosts
+  for direct_host in $(printf '%s\n' "$direct_hosts" | tr ',' ' '); do
+    case ",$orbstack_hosts," in
+      *",$direct_host,"*) ;;
+      *) wanted_orbstack_hosts=${wanted_orbstack_hosts:+$wanted_orbstack_hosts,}$direct_host ;;
+    esac
+  done
+}
+
+orbstack_hosts_are_settled() {
+  [ "$orbstack_hosts" = "$wanted_orbstack_hosts" ]
+}
+
+settle_orbstack_hosts() {
+  orbstack_hosts_are_settled ||
+    orbctl config set network.proxy.exclude "$wanted_orbstack_hosts"
+}
+
 orbstack_is_settled() {
-  command -v orbctl >/dev/null 2>&1 || return 0
-  [ "$(orbctl config get network_proxy)" = "$orbstack_proxy" ] || return 1
-  [ -z "$direct_hosts" ] ||
-    [ "$(orbctl config get network.proxy.exclude)" = "$direct_hosts" ]
+  ! $has_orbstack || {
+    [ "$(orbctl config get network_proxy)" = "$orbstack_proxy" ] &&
+      orbstack_hosts_are_settled
+  }
+}
+
+# The Docker daemon's own proxy only covers pulling images. On macOS this file
+# is left alone: OrbStack gives every container a proxy address of its own,
+# which follows network_proxy (https://github.com/orbstack/orbstack/issues/2449).
+read_docker_config() {
+  docker_config='{}'
+  [ ! -s "$DOCKER_CONFIG_FILE" ] || docker_config=$(jq . "$DOCKER_CONFIG_FILE") ||
+    die "$DOCKER_CONFIG_FILE is not valid JSON"
+  # halt_error ends with a status of its own, after printing the reason.
+  wanted_docker_config=$(
+    printf '%s\n' "$docker_config" | jq \
+      --arg proxy "$container_proxy" \
+      --arg direct_hosts "$direct_hosts" \
+      --arg written "$(cat "$DOCKER_PROXIES_WRITTEN" 2>/dev/null)" \
+      --arg file "$DOCKER_CONFIG_FILE" '
+        ($direct_hosts | split(",")) as $direct
+        | ($written | split("\n")) as $ours
+        | def is_ours: . as $value | any($ours[]; . == $value);
+          def hosts: .noProxy // "" | split(",");
+        .proxies.default |= (
+          . as $before
+          | if $proxy == "off" then
+              (. // {} | with_entries(select(.value | is_ours | not)))
+              | if . == ($before // {}) then .
+                else .noProxy = (hosts - $direct | join(",")) end
+              | if .noProxy == "" then del(.noProxy) else . end
+            elif any(.httpProxy, .httpsProxy;
+                . != null and . != $proxy and (is_ours | not)) then
+              "dotfiles-proxy: \($file) has a proxy this command did not write; remove it from proxies.default first\n"
+              | halt_error
+            else
+              .httpProxy = $proxy | .httpsProxy = $proxy
+              | .noProxy = (hosts + ($direct - hosts) | join(","))
+            end
+        )
+        | if .proxies.default == {} then del(.proxies.default) else . end
+        | if .proxies == {} then del(.proxies) else . end
+      '
+  ) || exit 2
+}
+
+docker_config_is_settled() {
+  ! $has_docker_config || [ "$docker_config" = "$wanted_docker_config" ]
+}
+
+# Listed as written first and forgotten last, so that a run that stops between
+# never leaves a proxy that "off" would take for someone else's.
+settle_docker_config() {
+  if [ "$container_proxy" != off ]; then
+    printf '%s\n' "$container_proxy" >>"$DOCKER_PROXIES_WRITTEN"
+  fi
+  if [ "$wanted_docker_config" = '{}' ]; then
+    rm -f "$DOCKER_CONFIG_FILE"
+  else
+    (
+      umask 077
+      mkdir -p "$(dirname -- "$DOCKER_CONFIG_FILE")"
+      printf '%s\n' "$wanted_docker_config" >"$DOCKER_CONFIG_FILE.new"
+    )
+    mv -f "$DOCKER_CONFIG_FILE.new" "$DOCKER_CONFIG_FILE"
+  fi
+  [ "$container_proxy" != off ] || rm -f "$DOCKER_PROXIES_WRITTEN"
+  printf 'Updated %s\n' "$DOCKER_CONFIG_FILE"
 }
 
 everything_is_settled() {
-  environment_is_settled && zshenv_loads_environment && orbstack_is_settled ||
-    return 1
+  environment_is_settled && zshenv_loads_environment && orbstack_is_settled &&
+    docker_config_is_settled || return 1
   ! system_program_is_needed || sh "$system_source" --check "$proxy"
 }
 
@@ -140,11 +262,36 @@ esac
   usage >&2
   exit 2
 }
-proxy=$1
+direct_hosts=$(sh "$system_source" --print-direct-hosts)
+has_orbstack=false
+if command -v orbctl >/dev/null 2>&1; then
+  has_orbstack=true
+  read_orbstack_hosts
+fi
 
+if [ "$1" = --direct-hosts ]; then
+  $has_orbstack || exit 0
+  if $check_only; then
+    orbstack_hosts_are_settled
+    exit
+  fi
+  settle_orbstack_hosts
+  exit 0
+fi
+
+proxy=$1
 proxy_variables=$(sh "$system_source" --print "$proxy") || exit 2
-direct_hosts=$(printf '%s\n' "$proxy_variables" | sed -n 's/^no_proxy=//p')
-[ "$proxy" = off ] || orbstack_proxy=$proxy
+orbstack_proxy=$proxy
+[ "$proxy" != off ] || orbstack_proxy=auto
+container_proxy=$proxy
+case "$proxy" in
+  http://localhost:* | http://127.*) container_proxy=off ;;
+esac
+has_docker_config=false
+if [ "$(uname -s)" = Linux ] && command -v jq >/dev/null 2>&1; then
+  has_docker_config=true
+  read_docker_config
+fi
 
 if $check_only; then
   everything_is_settled
@@ -174,13 +321,20 @@ if ! environment_is_settled; then
 fi
 zshenv_loads_environment || printf '%s\n' "$ZSHENV_STUB" >"$HOME/.zshenv"
 
-if ! command -v orbctl >/dev/null 2>&1; then
+if [ "$(uname -s)" = Linux ]; then
+  docker_config_is_settled || settle_docker_config
+  $has_docker_config ||
+    printf '%s\n' 'jq is not installed; Docker builds and containers were skipped. Run this again after installing it.'
+  [ "$container_proxy" = "$proxy" ] ||
+    printf 'Docker builds and containers cannot reach %s; they stay without a proxy.\n' "$proxy"
+fi
+
+if ! $has_orbstack; then
   [ "$(uname -s)" != Darwin ] ||
     printf '%s\n' 'OrbStack is not installed; skipped. Run this again after installing it.'
 elif ! orbstack_is_settled; then
   orbctl config set network_proxy "$orbstack_proxy"
-  [ -z "$direct_hosts" ] ||
-    orbctl config set network.proxy.exclude "$direct_hosts"
+  settle_orbstack_hosts
   printf 'Updated OrbStack\n'
 fi
 

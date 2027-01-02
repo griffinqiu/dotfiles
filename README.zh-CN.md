@@ -45,14 +45,20 @@ macOS上加`--screen-sharing`还会打开屏幕共享。要让别人能控制这
 dotfiles-proxy http://host:port   # 或者：off
 ```
 
-它覆盖shell（以及从中启动的Git、Homebrew和agent）、`apt`、Docker或OrbStack，以及
-Tailscale守护进程。localhost、内网地址和tailnet始终直连。走ssh的Git不经过HTTP代理；
+它覆盖shell（以及从中启动的Git、Homebrew和agent）、`apt`、Docker及其构建和容器、
+OrbStack，以及Tailscale守护进程。localhost、内网地址和tailnet始终直连。走ssh的Git不经过HTTP代理；
 没有直连出口时请用HTTPS远程地址。值有变化时会重启Docker和Tailscale守护进程；已经在
 运行的程序保持原来的设置。
 
+Linux上，构建和新容器从`~/.docker/config.json`拿到代理，文件里的其他内容不动。容器之间
+按名字互访也会走代理，需要直连的名字请加到其中的`proxies.default.noProxy`。代理在
+localhost上时不交给容器，因为它们连不到。OrbStack会把自己的代理交给容器；它的直连名单
+只补齐，不删减。代理由别处设置的Mac可以用`dotfiles-proxy --direct-hosts`只补这份名单。
+
 运行过之后（包括`off`），`aliases`里指向本地代理的别名会自动让开；从未运行过的机器
 不受影响。需要root的部分通过一条sudoers规则免密运行，由`dotfiles-first-step`或
-`dotfiles-proxy --install`安装。
+`dotfiles-proxy --install`安装：程序是`/etc/dotfiles/dotfiles-proxy-system`，规则是
+`/etc/sudoers.d/dotfiles-proxy`。如果root以外的人能替换这个程序，就拒绝安装。
 
 ## Bootstrap
 

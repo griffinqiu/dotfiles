@@ -9,7 +9,9 @@ export PATH LC_ALL
 umask 022
 
 SYSTEM_ROOT=
-DIRECT_HOSTS=localhost,127.0.0.1,127.0.0.0/8,::1,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,fd7a:115c:a1e0::/48,.ts.net
+# No IPv6 network here: httpx, which many Python clients use, fails over one.
+# The last two are one rule, because programs differ in which form they know.
+DIRECT_HOSTS='localhost,127.0.0.1,127.0.0.0/8,::1,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,.ts.net,*.ts.net'
 MAX_PORT=65535
 
 APT_PROXY_FILE=/etc/apt/apt.conf.d/95dotfiles-proxy
@@ -24,12 +26,15 @@ usage() {
 Usage: dotfiles-proxy-system URL|off
        dotfiles-proxy-system --check URL|off
        dotfiles-proxy-system --print URL|off
+       dotfiles-proxy-system --print-direct-hosts
 
 The part of dotfiles-proxy that needs root: apt, the Docker daemon, and the
 Tailscale daemon. URL is http://host:port.
 
   --check  Exit 1 if applying the value would change anything.
   --print  Print the proxy variables for the value; prints nothing for off.
+  --print-direct-hosts
+           Print the hosts that are never sent through a proxy.
 USAGE
 }
 
@@ -136,6 +141,10 @@ print_only=false
 case "${1:-}" in
   -h | --help)
     usage
+    exit 0
+    ;;
+  --print-direct-hosts)
+    printf '%s\n' "$DIRECT_HOSTS"
     exit 0
     ;;
   --check)

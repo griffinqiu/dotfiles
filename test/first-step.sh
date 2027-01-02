@@ -60,6 +60,13 @@ esac
 [ "$1" != -v ] || exit 0
 exec "$@"
 FAKE
+# The real owner of the test's directories is the tester, not root.
+write_fake ls <<'FAKE'
+#!/bin/sh
+for path do :; done
+printf '%s 0 0 Jan 1 00:00 %s\n' "$(cat "$TEST_STATE/listing" 2>/dev/null ||
+  printf 'drwxr-xr-x 2 0')" "$path"
+FAKE
 write_fake visudo <<'FAKE'
 #!/bin/sh
 [ ! -e "$TEST_STATE/visudo-fails" ]
@@ -97,7 +104,12 @@ write_fake apt-get <<'FAKE'
 [ ! -e "$TEST_STATE/apt-fails" ] || exit 100
 printf 'apt-get %s\n' "$*" >>"$TEST_STATE/log"
 case "$*" in
-  *install*) for package do printf '%s\n' "$package"; done >>"$TEST_STATE/packages" ;;
+  *install*)
+    for package do
+      printf '%s\n' "$package"
+      [ "$package" != jq ] || ln -s "$TEST_JQ" "$TEST_MACHINE_BIN/jq"
+    done >>"$TEST_STATE/packages"
+    ;;
 esac
 FAKE
 write_fake dpkg-query <<'FAKE'
@@ -207,7 +219,23 @@ case "$1" in
   -listallnetworkservices)
     printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Old\nUSB LAN\n'
     ;;
-  *) printf 'networksetup %s\n' "$*" >>"$TEST_STATE/log" ;;
+  -get*) cat "$TEST_STATE/system-${1#-get} $2" ;;
+  *)
+    printf 'networksetup %s\n' "$*" >>"$TEST_STATE/log"
+    kind=${1#-set}
+    case "$kind" in
+      *state)
+        settings="$TEST_STATE/system-${kind%state} $2"
+        [ "$3" = on ] && enabled=Yes || enabled=No
+        { printf 'Enabled: %s\n' "$enabled"; sed 1d "$settings"; } >"$settings.new"
+        mv "$settings.new" "$settings"
+        ;;
+      *)
+        printf 'Enabled: Yes\nServer: %s\nPort: %s\nAuthenticated Proxy Enabled: 0\n' \
+          "$3" "$4" >"$TEST_STATE/system-$kind $2"
+        ;;
+    esac
+    ;;
 esac
 FAKE
 write_fake xcode-select <<'FAKE'
@@ -262,6 +290,7 @@ cat >"$served/homebrew.sh" <<'FAKE'
 [ "$NONINTERACTIVE" = 1 ] || exit 1
 printf 'homebrew installer\n' >>"$TEST_STATE/log"
 [ ! -e "$TEST_STATE/homebrew-fails" ] || exit 1
+[ ! -e "$TEST_STATE/homebrew-is-killed" ] || { kill -9 "$PPID"; exit 1; }
 : >"$TEST_STATE/command-line-tools"
 cp "$TEST_SERVED/brew-fake" "$TEST_MACHINE_BIN/brew"
 chmod +x "$TEST_MACHINE_BIN/brew"
@@ -296,6 +325,12 @@ new_machine() {
   printf 'newbox\n' >"$TEST_STATE/tailscale-name"
   printf '/bin/bash\n' >"$TEST_STATE/shell"
   : >"$log"
+  for service in Wi-Fi Old 'USB LAN'; do
+    for kind in webproxy securewebproxy; do
+      printf 'Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0\n' \
+        >"$TEST_STATE/system-$kind $service"
+    done
+  done
   [ "$TEST_OS" != Linux ] || mkdir -p "$TEST_ROOT/etc/apt/apt.conf.d"
   # The root part ignores the environment on purpose, so its paths are edited.
   sed -e "s#^SYSTEM_ROOT=.*#SYSTEM_ROOT=$TEST_ROOT#" \
@@ -309,7 +344,7 @@ run_first_step() {
     PATH="$fake_bin:$TEST_MACHINE_BIN:$test_tmp/tools" \
     TEST_OS="$TEST_OS" TEST_ARCH="$TEST_ARCH" TEST_STATE="$TEST_STATE" \
     TEST_ROOT="$TEST_ROOT" TEST_MACHINE_BIN="$TEST_MACHINE_BIN" \
-    TEST_SERVED="$served" DOTFILES_SYSTEM_ROOT="$TEST_ROOT" \
+    TEST_SERVED="$served" TEST_JQ="$jq_path" DOTFILES_SYSTEM_ROOT="$TEST_ROOT" \
     DOTFILES_RAW_URL=test://repo \
     "${TEST_SHELL:-/bin/sh}" "$repo_root/bin/dotfiles-first-step" \
     --name newbox --user tester --authorized-key "$TEST_KEY" "$@" \
@@ -319,6 +354,7 @@ run_first_step() {
 # The real docker, brew, and tailscale must stay out of reach, so the tests get
 # only the plain tools.
 mkdir -p "$test_tmp/tools"
+jq_path=$(command -v jq)
 for tool in awk bash cat chmod cksum cmp cp cut dirname env find grep head ln \
   mkdir mktemp mv readlink rm rmdir sed sh sleep sort tail touch tr wget; do
   tool_path=$(command -v "$tool" || true)
@@ -394,8 +430,7 @@ grep -qx "HTTPS_PROXY=$TEST_PROXY" "$TEST_ROOT/etc/tailscale/tailscaled-env.txt"
 grep -qx 'networksetup -setsecurewebproxy USB LAN proxy.test 3128' "$log" ||
   fail 'the Command Line Tools need the system proxy'
 ! grep -q 'networksetup.*Old' "$log" || fail 'a disabled network service must be skipped'
-[ "$(grep networksetup "$log" | tail -n 1)" = 'networksetup -setsecurewebproxystate USB LAN off' ] ||
-  fail 'the system proxy must be taken back'
+! grep -l 'Enabled: Yes' "$TEST_STATE"/system-*proxy* || fail 'the system proxy must be taken back'
 [ "$(cat "$TEST_STATE/shell")" = /bin/zsh ] || fail 'the login shell must be zsh'
 [ -f "$done_file" ] || fail 'the done file is missing'
 expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --screen-sharing
@@ -444,13 +479,45 @@ rm "$TEST_STATE/launchctl-is-blocked"
 : >"$TEST_STATE/homebrew-fails"
 ! run_first_step --proxy "$TEST_PROXY" || fail 'a failed Homebrew must stop the run'
 grep -q 'Stopped at "Homebrew"' "$output" || fail 'the failed step must be named'
-grep -qx 'networksetup -setwebproxystate Wi-Fi off' "$log" ||
+grep -q '^networksetup -setwebproxy Wi-Fi proxy.test' "$log" || fail 'the system proxy must be set'
+! grep -l 'Enabled: Yes' "$TEST_STATE"/system-*proxy* ||
   fail 'a failure must take the system proxy back'
 [ ! -e "$done_file" ] || fail 'a stopped run must not look done'
 rm "$TEST_STATE/homebrew-fails"
 run_first_step --proxy "$TEST_PROXY" || fail 'the next run must continue'
 [ -f "$done_file" ] || fail 'the done file is missing'
 pass 'a failed step is named, and the next run continues there'
+
+new_machine proxied-mac Darwin arm64
+set_system_proxy() {
+  printf 'Enabled: %s\nServer: %s\nPort: %s\nAuthenticated Proxy Enabled: %s\n' \
+    "$2" "$3" "$4" "$5" >"$TEST_STATE/system-$1"
+}
+set_system_proxy 'webproxy Wi-Fi' Yes only-http.test 8080 0
+set_system_proxy 'securewebproxy Wi-Fi' No filled-in.test 8443 0
+set_system_proxy 'webproxy USB LAN' No with-password.test 8081 1
+: >"$TEST_STATE/homebrew-is-killed"
+# The braces hide the shell's own notice of the kill.
+{ ! run_first_step --proxy "$TEST_PROXY"; } 2>/dev/null || fail 'a killed run must not succeed'
+grep -q 'Server: proxy.test' "$TEST_STATE/system-securewebproxy Wi-Fi" ||
+  fail 'the run must have been killed while the system proxy was changed'
+grep -q 'with-password.test' "$TEST_STATE/system-webproxy USB LAN" ||
+  fail 'a proxy whose password cannot be read must not be replaced'
+rm "$TEST_STATE/homebrew-is-killed"
+: >"$TEST_STATE/homebrew-fails"
+! run_first_step --proxy "$TEST_PROXY" || fail 'a failed Homebrew must stop the run'
+rm "$TEST_STATE/homebrew-fails"
+run_first_step --proxy "$TEST_PROXY" || fail 'the next run must continue'
+for settings in 'webproxy Wi-Fi|Yes only-http.test 8080 0' \
+  'securewebproxy Wi-Fi|No filled-in.test 8443 0' \
+  'webproxy USB LAN|No with-password.test 8081 1'; do
+  [ "$(sed 's/.*: //' "$TEST_STATE/system-${settings%%|*}" | tr '\n' ' ')" = "${settings#*|} " ] ||
+    fail "not restored: ${settings%%|*}: $(cat "$TEST_STATE/system-${settings%%|*}")"
+done
+grep -q 'Enabled: No' "$TEST_STATE/system-securewebproxy USB LAN" ||
+  fail 'a proxy that was off must be off again'
+expect_second_run_to_change_nothing --proxy "$TEST_PROXY"
+pass 'the system proxy is as it was, also after a killed run'
 
 # --- Linux ---
 
@@ -473,12 +540,21 @@ case "$(cat "$TEST_STATE/shell")" in
   */zsh) ;;
   *) fail 'the login shell must be zsh' ;;
 esac
+[ "$(jq -r .proxies.default.httpProxy "$home/.docker/config.json")" = "$TEST_PROXY" ] ||
+  fail 'docker builds need the proxy, once jq is installed'
 grep -qx "tailscale installer proxy=$TEST_PROXY" "$log" ||
   fail 'the installer must get the proxy through sudo'
 grep -qx 'tailscale up --operator=tester' "$log" || fail 'the user must be the operator'
 ! grep -q 'Screen Sharing' "$output" || fail '--screen-sharing is for macOS only'
 expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --protect-process extra-name
 pass 'a new Linux computer is prepared, and a second run changes nothing'
+
+new_machine unsafe-linux Linux x86_64
+printf 'drwxr-xr-x 2 1000' >"$TEST_STATE/listing"
+! run_first_step || fail 'a directory the user owns must stop the run'
+grep -q 'Stopped at "Proxy"' "$output" || fail 'the failed step must be named'
+[ -z "$(find "$TEST_ROOT/etc" -name 'dotfiles-proxy*')" ] || fail 'nothing may be installed'
+pass 'a root part that others could replace is not installed'
 
 new_machine broken-linux Linux x86_64
 : >"$TEST_STATE/apt-fails"

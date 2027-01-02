@@ -7,8 +7,9 @@ HOMEBREW_INSTALLER_URL=https://raw.githubusercontent.com/Homebrew/install/HEAD/i
 TAILSCALE_INSTALLER_URL=https://tailscale.com/install.sh
 
 SYSTEM_ROOT=${DOTFILES_SYSTEM_ROOT:-}
-PROXY_SYSTEM_PROGRAM=$SYSTEM_ROOT/usr/local/libexec/dotfiles-proxy-system
+PROXY_SYSTEM_PROGRAM=$SYSTEM_ROOT/etc/dotfiles/dotfiles-proxy-system
 MACOS_TAILSCALE_APP=$SYSTEM_ROOT/Applications/Tailscale.app
+SYSTEM_PROXY_BACKUP=$HOME/.local/state/dotfiles/system-proxy-before
 DONE_FILE=$HOME/.local/state/dotfiles/first-step-done
 
 SSH_PORT=22
@@ -71,12 +72,14 @@ begin_change() {
 
 work_dir=
 sudo_refresher=
-system_proxy_is_temporary=false
 on_exit() {
   exit_status=$?
   trap - EXIT
-  ! $system_proxy_is_temporary || set_macos_system_proxy_state off || :
-  [ -z "$sudo_refresher" ] || kill "$sudo_refresher" 2>/dev/null || :
+  if [ -n "$sudo_refresher" ]; then
+    macos_restore_system_proxy ||
+      printf '\nThe system proxy is still changed; run the same line again to take it back.\n' >&2
+    kill "$sudo_refresher" 2>/dev/null || :
+  fi
   [ -z "$work_dir" ] || rm -rf -- "$work_dir"
   if [ "$exit_status" -ne 0 ] && [ -n "$current_step" ]; then
     printf '\nStopped at "%s"; the reason is above. Run the same line again to continue from there.\n' \
@@ -245,21 +248,58 @@ macos_start_screen_sharing() {
     com.apple.access_screensharing "$SCREEN_SHARING_PORT" 'Screen Sharing'
 }
 
-# softwareupdate fetches the Command Line Tools and only knows this setting.
-set_macos_system_proxy_state() {
+# Prints one line per setting: kind|enabled|server|port|has password|service.
+macos_read_system_proxy() {
   networksetup -listallnetworkservices | sed -e 1d -e '/^\*/d' >"$work_dir/services"
   while IFS= read -r network_service; do
-    if [ "$1" = on ]; then
-      authority=${proxy#http://}
-      sudo networksetup -setwebproxy "$network_service" \
-        "${authority%:*}" "${authority#*:}" </dev/null
-      sudo networksetup -setsecurewebproxy "$network_service" \
-        "${authority%:*}" "${authority#*:}" </dev/null
-    else
-      sudo networksetup -setwebproxystate "$network_service" off </dev/null
-      sudo networksetup -setsecurewebproxystate "$network_service" off </dev/null
-    fi
+    for proxy_kind in webproxy securewebproxy; do
+      proxy_settings=$(
+        networksetup "-get$proxy_kind" "$network_service" </dev/null |
+          awk -F ': ' '
+            { value[$1] = $2 }
+            END {
+              print value["Enabled"] "|" value["Server"] "|" value["Port"] "|" \
+                value["Authenticated Proxy Enabled"]
+            }'
+      )
+      printf '%s|%s|%s\n' "$proxy_kind" "$proxy_settings" "$network_service"
+    done
   done <"$work_dir/services"
+}
+
+# softwareupdate fetches the Command Line Tools and only knows this setting.
+# The backup comes first and survives a killed run, which the next one undoes.
+macos_change_system_proxy() {
+  mkdir -p "$(dirname -- "$SYSTEM_PROXY_BACKUP")"
+  macos_read_system_proxy >"$SYSTEM_PROXY_BACKUP.new"
+  mv -f "$SYSTEM_PROXY_BACKUP.new" "$SYSTEM_PROXY_BACKUP"
+  authority=${proxy#http://}
+  while IFS='|' read -r proxy_kind _ _ _ has_password network_service; do
+    # Its password cannot be read, so it could not be put back.
+    [ "$has_password" != 1 ] || continue
+    sudo networksetup "-set$proxy_kind" "$network_service" \
+      "${authority%:*}" "${authority#*:}" </dev/null
+  done <"$SYSTEM_PROXY_BACKUP"
+}
+
+macos_restore_system_proxy() {
+  [ -f "$SYSTEM_PROXY_BACKUP" ] || return 0
+  networksetup -listallnetworkservices | sed -e 1d -e 's/^\*//' >"$work_dir/services"
+  while IFS='|' read -r proxy_kind was_enabled server port has_password network_service; do
+    [ "$has_password" != 1 ] || continue
+    # An adapter can be gone since the backup.
+    grep -qxF -- "$network_service" "$work_dir/services" || continue
+    # Setting a server also turns it on.
+    if [ -n "$server" ]; then
+      sudo networksetup "-set$proxy_kind" "$network_service" \
+        "$server" "$port" </dev/null || return 1
+    fi
+    if [ -z "$server" ] || [ "$was_enabled" != Yes ]; then
+      sudo networksetup "-set${proxy_kind}state" "$network_service" off \
+        </dev/null || return 1
+    fi
+  done <"$SYSTEM_PROXY_BACKUP"
+  rm -f "$SYSTEM_PROXY_BACKUP"
 }
 
 macos_has_system_proxy() {
@@ -271,15 +311,11 @@ macos_install_homebrew() {
     begin_change 'installing Homebrew and the Command Line Tools; this takes minutes'
     fetch "$HOMEBREW_INSTALLER_URL" "$work_dir/homebrew.sh"
     if [ -n "$proxy" ] && [ "$proxy" != off ] && ! macos_has_system_proxy; then
-      system_proxy_is_temporary=true
-      set_macos_system_proxy_state on
+      macos_change_system_proxy
     fi
     # No stdin, or a failed install asks for a click in a window.
     NONINTERACTIVE=1 /bin/bash "$work_dir/homebrew.sh" </dev/null
-    if $system_proxy_is_temporary; then
-      set_macos_system_proxy_state off
-      system_proxy_is_temporary=false
-    fi
+    macos_restore_system_proxy
   fi
   xcode-select -p >/dev/null 2>&1 ||
     die 'the Command Line Tools are missing; run: xcode-select --install'
@@ -531,11 +567,16 @@ main() {
   step 'Ask for the password of this computer, once'
   sudo -v
   # Signing in to Tailscale can take longer than sudo remembers the password.
-  (while sleep "$SUDO_REFRESH_SECONDS"; do sudo -n -v || exit; done) \
+  (while sleep "$SUDO_REFRESH_SECONDS" && kill -0 $$; do sudo -n -v || exit; done) \
     </dev/null >/dev/null 2>&1 &
   sudo_refresher=$!
   ! $is_macos || caffeinate -ims -w $$ &
 
+  if [ -f "$SYSTEM_PROXY_BACKUP" ]; then
+    step 'System proxy'
+    begin_change 'taking back what an interrupted run changed'
+    macos_restore_system_proxy
+  fi
   step 'Proxy'
   set_proxy
   step 'Host name'
@@ -563,6 +604,8 @@ main() {
     join_tailnet
     step 'Packages'
     linux_install_packages
+    step 'Proxy of Docker builds, which needs jq from the packages'
+    set_proxy
     step 'Home directory under /Users'
     linux_link_users_directory
     step 'earlyoom'

@@ -49,15 +49,27 @@ dotfiles-proxy http://host:port   # or: off
 ```
 
 This covers shells (and so Git, Homebrew, and agents started in them), `apt`,
-Docker or OrbStack, and the Tailscale daemon. localhost, private addresses, and
-the tailnet stay direct. Git over ssh does not use an HTTP proxy; use HTTPS
-remotes where there is no direct way out. A changed value restarts the Docker
-and Tailscale daemons; running programs keep their old setting.
+Docker with its builds and containers, OrbStack, and the Tailscale daemon.
+localhost, private addresses, and the tailnet stay direct. Git over ssh does not
+use an HTTP proxy; use HTTPS remotes where there is no direct way out. A changed
+value restarts the Docker and Tailscale daemons; running programs keep their old
+setting.
+
+On Linux, builds and new containers get the proxy from `~/.docker/config.json`,
+where everything else stays as it is. They reach each other by name through the
+proxy too, so add such names to `proxies.default.noProxy` there. A proxy on
+localhost is not given to them, because they cannot reach it. OrbStack passes
+its own proxy on to containers. Its list of direct hosts is completed, never
+shortened; `dotfiles-proxy --direct-hosts` does only that, for a Mac whose proxy
+is set elsewhere.
 
 Once it has run, even with `off`, the local-proxy aliases in `aliases` step
 aside. On a machine where it never ran, nothing changes. The part that needs
 root runs without a password through a sudoers rule, which
-`dotfiles-first-step` or `dotfiles-proxy --install` sets up.
+`dotfiles-first-step` or `dotfiles-proxy --install` sets up: the program
+`/etc/dotfiles/dotfiles-proxy-system` and the rule
+`/etc/sudoers.d/dotfiles-proxy`. Both are refused if anyone but root could
+replace the program.
 
 ## Bootstrap
 
