@@ -112,6 +112,7 @@ cat "$TEST_STATE/locales" 2>/dev/null
 FAKE
 write_fake localedef <<'FAKE'
 #!/bin/sh
+grep -qx locales "$TEST_STATE/packages" || exit 1
 printf 'en_US.utf8\n' >"$TEST_STATE/locales"
 FAKE
 write_fake hostnamectl <<'FAKE'

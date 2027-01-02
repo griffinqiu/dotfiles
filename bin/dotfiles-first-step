@@ -350,7 +350,8 @@ install_apt_packages() {
 }
 
 linux_start_ssh() {
-  printf 'openssh-server -\n' >"$work_dir/ssh-packages"
+  # Every install also generates the locale, which a minimal system cannot.
+  printf 'openssh-server -\nlocales -\n' >"$work_dir/ssh-packages"
   install_apt_packages "$work_dir/ssh-packages"
   # Ubuntu starts sshd through the socket, Debian through the service.
   if systemctl is-active --quiet ssh.socket ||
