@@ -101,6 +101,12 @@ case "$url" in
   *) exit 22 ;;
 esac
 FAKE
+# Tailscale without a fixed name takes the host name, in lower case.
+write_fake follow-host-name <<'FAKE'
+#!/bin/sh
+[ ! -e "$TEST_STATE/tailscale-daemon" ] || [ -e "$TEST_STATE/tailscale-hostname" ] ||
+  printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]' >"$TEST_STATE/tailscale-name"
+FAKE
 # Linux
 write_fake apt-get <<'FAKE'
 #!/bin/sh
@@ -134,7 +140,10 @@ write_fake hostnamectl <<'FAKE'
 #!/bin/sh
 case "$1" in
   --static) cat "$TEST_STATE/hostname" ;;
-  set-hostname) printf '%s\n' "$2" >"$TEST_STATE/hostname" ;;
+  set-hostname)
+    printf '%s\n' "$2" >"$TEST_STATE/hostname"
+    follow-host-name "$2"
+    ;;
 esac
 FAKE
 write_fake systemctl <<'FAKE'
@@ -171,7 +180,10 @@ write_fake scutil <<'FAKE'
 #!/bin/sh
 case "$1" in
   --get) cat "$TEST_STATE/scutil-$2" 2>/dev/null ;;
-  --set) printf '%s\n' "$3" >"$TEST_STATE/scutil-$2" ;;
+  --set)
+    printf '%s\n' "$3" >"$TEST_STATE/scutil-$2"
+    follow-host-name "$3"
+    ;;
   --proxy) cat "$TEST_STATE/system-proxy" 2>/dev/null || : ;;
 esac
 FAKE
@@ -294,25 +306,27 @@ cat >"$served/tailscale-fake" <<'FAKE'
 #!/bin/sh
 printf 'tailscale %s\n' "$*" >>"$TEST_STATE/log"
 [ -e "$TEST_STATE/tailscale-daemon" ] || exit 1
+for argument do
+  case "$argument" in
+    --hostname=*)
+      [ -e "$TEST_STATE/tailscale-forgets" ] || printf '%s\n' "${argument#--hostname=}" >"$TEST_STATE/tailscale-hostname"
+      ;;
+  esac
+done
 case "$1" in
   status)
     printf '{\n  "BackendState": "%s",\n  "Self": {\n    "DNSName": "%s.tail.ts.net."\n  }\n}\n' \
-      "$(cat "$TEST_STATE/tailscale-state")" "$(cat "$TEST_STATE/tailscale-name")"
+      "$(cat "$TEST_STATE/tailscale-state")" \
+      "$(cat "$TEST_STATE/tailscale-hostname" 2>/dev/null || cat "$TEST_STATE/tailscale-name")"
     ;;
   up)
     printf 'To authenticate, visit: https://login.test\n'
     printf 'Running\n' >"$TEST_STATE/tailscale-state"
     ;;
-  set)
-    case "$2" in
-      --hostname=*)
-        [ -e "$TEST_STATE/name-is-taken" ] ||
-          printf '%s\n' "${2#--hostname=}" >"$TEST_STATE/tailscale-name"
-        ;;
-      --operator=*) printf '%s\n' "${2#--operator=}" >"$TEST_STATE/operator" ;;
-    esac
+  debug)
+    printf '  "OperatorUser": "%s",\n  "Hostname": "%s",\n' \
+      "$(cat "$TEST_STATE/operator" 2>/dev/null)" "$(cat "$TEST_STATE/tailscale-hostname" 2>/dev/null)"
     ;;
-  debug) printf '  "OperatorUser": "%s",\n' "$(cat "$TEST_STATE/operator" 2>/dev/null)" ;;
 esac
 case "$*" in
   *--operator=*) printf 'tester\n' >"$TEST_STATE/operator" ;;
@@ -362,7 +376,7 @@ new_machine() {
   printf '127.0.0.1\tlocalhost\n127.0.1.1\told-name\n' >"$TEST_ROOT/etc/hosts"
   printf 'old-name\n' >"$TEST_STATE/hostname"
   printf 'NeedsLogin\n' >"$TEST_STATE/tailscale-state"
-  printf 'newbox\n' >"$TEST_STATE/tailscale-name"
+  printf 'old-name\n' >"$TEST_STATE/tailscale-name"
   printf '/bin/bash\n' >"$TEST_STATE/shell"
   : >"$log"
   for service in Wi-Fi Old 'USB LAN'; do
@@ -439,7 +453,8 @@ grep -q 'must be "somebody"' "$output" || fail 'the refusal needs a reason'
 pass 'a wrong processor or user name is refused before anything happens'
 
 new_machine arguments Linux x86_64
-for bad_arguments in '--name -x' '--name Upper' '--name a.b' '--protect-process a|b' \
+for bad_arguments in '--name -x' '--name Upper' '--name a.b' '--computer-name a.b' \
+  '--computer-name Box-' '--protect-process a|b' \
   '--authorized-key nonsense' '--unknown x'; do
   # shellcheck disable=SC2086 # Two words on purpose.
   ! run_first_step $bad_arguments || fail "must refuse: $bad_arguments"
@@ -539,6 +554,7 @@ chmod +x "$TEST_MACHINE_BIN/brew"
 : >"$TEST_STATE/command-line-tools"
 : >"$TEST_STATE/tailscale-daemon"
 printf 'Running\n' >"$TEST_STATE/tailscale-state"
+printf 'newbox\n' >"$TEST_STATE/tailscale-hostname"
 printf '/bin/zsh\n' >"$TEST_STATE/shell"
 printf 'ssh-rsa AAAAOLD old@host' >"$home/.ssh/authorized_keys"
 printf 'export MINE=1\n' >"$home/.zshenv"
@@ -558,11 +574,34 @@ grep -q 'does not load' "$output" || fail 'the conflict must be explained'
 [ ! -e "$done_file" ] || fail 'a stopped run must not look done'
 pass 'a conflicting ~/.zshenv stops the run and stays'
 
+rm "$TEST_STATE/tailscale-hostname"
 printf 'elsewhere\n' >"$TEST_STATE/tailscale-name"
 run_first_step || fail 'a wrong tailnet name must be corrected'
 grep -qx 'tailscale set --hostname=newbox' "$log" || fail 'the name must be asked for'
 ! grep -q 'sudo .*Tailscale.app' "$log" || fail 'the app must not run as root'
 pass 'the Tailscale app is asked for the right name without root'
+
+# As an earlier version left it: every name is the same, and none is fixed.
+rm "$TEST_STATE/tailscale-hostname"
+printf 'newbox\n' >"$TEST_STATE/tailscale-name"
+: >"$log"
+run_first_step --computer-name Testers-NewBox || fail 'a new computer name must succeed'
+for name_kind in ComputerName HostName LocalHostName; do
+  [ "$(cat "$TEST_STATE/scutil-$name_kind")" = Testers-NewBox ] || fail "$name_kind is not set"
+done
+[ "$(cat "$TEST_STATE/tailscale-hostname")" = newbox ] || fail 'the tailnet name must be fixed'
+[ "$(cat "$TEST_STATE/tailscale-name")" = newbox ] ||
+  fail 'the tailnet name must be fixed before the host name changes'
+expect_second_run_to_change_nothing --computer-name Testers-NewBox
+pass 'a computer name of its own leaves the tailnet name alone'
+
+rm "$TEST_STATE/tailscale-hostname"
+: >"$TEST_STATE/tailscale-forgets"
+! run_first_step --computer-name Other-Name || fail 'a name that is not kept must stop the run'
+grep -q 'did not keep the name' "$output" || fail 'the refusal needs a reason'
+[ "$(cat "$TEST_STATE/scutil-HostName")" = Testers-NewBox ] ||
+  fail 'the host name must wait for the tailnet name'
+pass 'the host name stays while the tailnet name is not fixed'
 
 new_machine blocked-mac Darwin arm64
 : >"$TEST_STATE/launchctl-is-blocked"
@@ -617,10 +656,12 @@ pass 'the system proxy is as it was, also after a killed run'
 
 new_machine linux Linux x86_64
 run_first_step --proxy "$TEST_PROXY" --screen-sharing --awake-on-power \
-  --protect-process extra-name ||
+  --computer-name Testers-NewBox --protect-process extra-name ||
   fail 'a new Linux computer must succeed'
-[ "$(cat "$TEST_STATE/hostname")" = newbox ] || fail 'the host name is not set'
-grep -q '^127.0.1.1.*newbox.*old-name' "$TEST_ROOT/etc/hosts" ||
+[ "$(cat "$TEST_STATE/hostname")" = Testers-NewBox ] || fail 'the host name is not set'
+[ "$(cat "$TEST_STATE/tailscale-name")" = old-name ] ||
+  fail 'the tailnet name must be fixed before the host name changes'
+grep -q '^127.0.1.1.*Testers-NewBox.*old-name' "$TEST_ROOT/etc/hosts" ||
   fail 'the new name must resolve and the old one stay'
 for package in openssh-server earlyoom docker.io docker-buildx zsh git-lfs; do
   grep -qxF "$package" "$TEST_STATE/packages" || fail "missing package: $package"
@@ -639,10 +680,11 @@ esac
   fail 'docker builds need the proxy, once jq is installed'
 grep -qx "tailscale installer proxy=$TEST_PROXY" "$log" ||
   fail 'the installer must get the proxy through sudo'
-grep -qx 'tailscale up --operator=tester' "$log" || fail 'the user must be the operator'
+grep -qx 'tailscale up --hostname=newbox --operator=tester' "$log" || fail 'the user must be the operator'
 ! grep -q 'Screen Sharing' "$output" || fail '--screen-sharing is for macOS only'
 ! grep -q pmset "$log" || fail '--awake-on-power is for macOS only'
-expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --protect-process extra-name
+expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --computer-name Testers-NewBox \
+  --protect-process extra-name
 pass 'a new Linux computer is prepared, and a second run changes nothing'
 
 new_machine unsafe-linux Linux x86_64

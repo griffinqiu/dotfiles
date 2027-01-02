@@ -33,11 +33,14 @@ Bootstrap reminds you when it is not, but never changes it itself.
 
 `bin/dotfiles-first-step` comes before all of this: it takes a computer from its
 first login to one that can be managed over ssh, and asks for the password once.
-It sets the proxy, host name, ssh and its key, Tailscale, and everything
+It sets the proxy, ssh and its key, Tailscale, the host name, and everything
 Bootstrap would later need `sudo` for. It runs from one pasted line, without a
 checkout; `dotfiles-first-step --help` prints that line. It supports
 Apple-silicon macOS and x86_64 Linux with `apt`. Running it again continues
 where it stopped.
+
+`--name` is the name in the tailnet. `--computer-name` gives the computer itself
+another one, which may have capitals.
 
 On macOS, `--screen-sharing` also turns on Screen Sharing. Letting others
 control the Mac takes one more click in System Settings, which it describes.

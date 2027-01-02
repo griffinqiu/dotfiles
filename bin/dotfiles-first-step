@@ -25,18 +25,22 @@ EARLYOOM_PROTECTED='herdr|sshd|sshd-session|systemd|systemd-.*|claude|codex|tail
 usage() {
   cat <<'USAGE'
 Usage: dotfiles-first-step --name NAME --user USER --authorized-key KEY
-                           [--proxy http://host:port|off] [--screen-sharing]
-                           [--awake-on-power] [--protect-process NAME]...
+                           [--computer-name NAME] [--proxy http://host:port|off]
+                           [--screen-sharing] [--awake-on-power]
+                           [--protect-process NAME]...
 
 Prepares a new computer so that everything else can be done over ssh: proxy,
-host name, ssh, Tailscale, and whatever later needs a password. Supports
+ssh, Tailscale, host name, and whatever later needs a password. Supports
 Apple-silicon macOS and x86_64 Linux with apt. Asks for the sudo password once.
 Every step looks before it acts, so running the same line again continues
 where it stopped, and changes nothing once all is done.
 
-  --name             Host name, and the name in the tailnet.
+  --name             The name in the tailnet.
   --user             The user name this computer must have; refused otherwise.
   --authorized-key   One public key line allowed to log in over ssh.
+  --computer-name    The name the computer gives itself: its host name, and on
+                     macOS also the names in System Settings. Left out, it is
+                     the same as --name.
   --proxy            Apply with dotfiles-proxy before anything else. Left out,
                      the current proxy settings stay as they are.
   --screen-sharing   Turn on Screen Sharing (macOS only).
@@ -184,6 +188,10 @@ tailscale_field() {
     sed -n "s/^ *\"$1\": \"\([^\"]*\)\".*/\1/p" | head -n 1
 }
 
+tailscale_pref_is() {
+  "$tailscale_cli" debug prefs 2>/dev/null | grep -qF "\"$1\": \"$2\""
+}
+
 tailnet_name_is_right() {
   tailnet_name=$(tailscale_field DNSName)
   [ "${tailnet_name%%.*}" = "$name" ]
@@ -202,18 +210,23 @@ join_tailnet() {
   if [ "$(tailscale_field BackendState)" != Running ]; then
     begin_change 'joining; open the link below in any browser to sign in'
     if $is_macos; then
-      change_tailscale up
+      change_tailscale up --hostname="$name"
     else
-      change_tailscale up --operator="$user"
+      change_tailscale up --hostname="$name" --operator="$user"
     fi
-  elif ! $is_macos && ! tailscale_operator_is_set; then
+  elif ! $is_macos && ! tailscale_pref_is OperatorUser "$user"; then
     begin_change "letting $user use tailscale without sudo"
     change_tailscale set --operator="$user"
   fi
 
-  tailnet_name_is_right && return 0
-  begin_change "asking for the name $name"
-  change_tailscale set --hostname="$name"
+  # Without this preference the tailnet name follows the host name, also when
+  # it happens to be right now.
+  if ! tailscale_pref_is Hostname "$name"; then
+    begin_change "fixing the name $name in the tailnet"
+    change_tailscale set --hostname="$name"
+    tailscale_pref_is Hostname "$name" ||
+      die "Tailscale did not keep the name \"$name\""
+  fi
   wait_for tailnet_name_is_right ||
     die "the tailnet calls this computer \"${tailnet_name%%.*}\", not \"$name\". If an older computer holds that name, remove it at https://login.tailscale.com/admin/machines"
 }
@@ -222,9 +235,9 @@ join_tailnet() {
 
 macos_set_hostname() {
   for name_kind in ComputerName HostName LocalHostName; do
-    [ "$(scutil --get "$name_kind" 2>/dev/null || true)" != "$name" ] || continue
-    begin_change "$name_kind is now $name"
-    sudo scutil --set "$name_kind" "$name"
+    [ "$(scutil --get "$name_kind" 2>/dev/null || true)" != "$computer_name" ] || continue
+    begin_change "$name_kind is now $computer_name"
+    sudo scutil --set "$name_kind" "$computer_name"
   done
 }
 
@@ -422,18 +435,18 @@ macos_use_zsh() {
 # --- Linux ------------------------------------------------------------------
 
 linux_set_hostname() {
-  if [ "$(hostnamectl --static)" != "$name" ]; then
-    begin_change "it is now $name"
-    sudo hostnamectl set-hostname "$name"
+  if [ "$(hostnamectl --static)" != "$computer_name" ]; then
+    begin_change "it is now $computer_name"
+    sudo hostnamectl set-hostname "$computer_name"
   fi
   # sudo complains on every call when its own host name does not resolve.
   hosts_file=$SYSTEM_ROOT/etc/hosts
-  if ! awk -v name="$name" '
+  if ! awk -v name="$computer_name" '
     $1 == "127.0.1.1" { for (i = 2; i <= NF; i++) if ($i == name) found = 1 }
     END { exit !found }
   ' "$hosts_file"; then
     begin_change "adding it to $hosts_file"
-    awk -v name="$name" '
+    awk -v name="$computer_name" '
       $1 == "127.0.1.1" && !done { $1 = $1 "\t" name; done = 1 }
       { print }
       END { if (!done) print "127.0.1.1\t" name }
@@ -461,10 +474,6 @@ linux_start_ssh() {
   fi
   begin_change 'starting it'
   sudo systemctl enable --now ssh.service
-}
-
-tailscale_operator_is_set() {
-  "$tailscale_cli" debug prefs 2>/dev/null | grep -qF "\"OperatorUser\": \"$user\""
 }
 
 linux_install_tailscale() {
@@ -539,6 +548,7 @@ linux_prepare_login() {
 
 parse_arguments() {
   name=
+  computer_name=
   user=
   authorized_key=
   proxy=
@@ -565,6 +575,7 @@ parse_arguments() {
     [ "$#" -ge 2 ] || die "missing value or unknown option: $1"
     case "$1" in
       --name) name=$2 ;;
+      --computer-name) computer_name=$2 ;;
       --user) user=$2 ;;
       --authorized-key) authorized_key=$2 ;;
       --proxy) proxy=$2 ;;
@@ -585,6 +596,13 @@ parse_arguments() {
       ;;
   esac
   [ "${#name}" -le "$MAX_HOSTNAME_LENGTH" ] || die '--name is too long'
+  : "${computer_name:=$name}"
+  case "$computer_name" in
+    -* | *- | *[!A-Za-z0-9-]*)
+      die '--computer-name must be letters, digits, and inner hyphens'
+      ;;
+  esac
+  [ "${#computer_name}" -le "$MAX_HOSTNAME_LENGTH" ] || die '--computer-name is too long'
   [ -n "$user" ] || die '--user is required'
   case "$authorized_key" in
     *'
@@ -655,8 +673,6 @@ main() {
   fi
   step 'Proxy'
   set_proxy
-  step 'Host name'
-  if $is_macos; then macos_set_hostname; else linux_set_hostname; fi
   step 'ssh'
   if $is_macos; then macos_start_ssh; else linux_start_ssh; fi
   step 'ssh key'
@@ -672,12 +688,18 @@ main() {
     step 'Tailscale'
     macos_install_tailscale
     join_tailnet
+    # Only now, as Tailscale follows the host name until its own name is fixed.
+    step 'Host name'
+    macos_set_hostname
     step 'Login shell'
     macos_use_zsh
   else
     step 'Tailscale'
     linux_install_tailscale
     join_tailnet
+    # Only now, as Tailscale follows the host name until its own name is fixed.
+    step 'Host name'
+    linux_set_hostname
     step 'Packages'
     linux_install_packages
     step 'Proxy of Docker builds, which needs jq from the packages'

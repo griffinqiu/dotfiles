@@ -31,10 +31,12 @@ Bootstrap发现不是zsh时会提示，但不会替你修改。
 ## 新电脑
 
 `bin/dotfiles-first-step`排在这一切之前：把一台刚能登录的电脑变成可以通过ssh管理的
-电脑，密码只输一次。它设置代理、主机名、ssh和公钥、Tailscale，并提前做完Bootstrap
+电脑，密码只输一次。它设置代理、ssh和公钥、Tailscale、主机名，并提前做完Bootstrap
 以后需要`sudo`的事。它由粘贴的一行命令运行，不需要先有checkout；
 `dotfiles-first-step --help`会打印这一行。支持Apple芯片的macOS和使用`apt`的x86_64
 Linux。再次运行会从停下的地方继续。
+
+`--name`是tailnet里的名字；电脑自己要用另一个名字时加`--computer-name`，可以有大写字母。
 
 macOS上加`--screen-sharing`还会打开屏幕共享。要让别人能控制这台Mac，还需在系统设置里
 点一下，脚本会说明点哪里。
