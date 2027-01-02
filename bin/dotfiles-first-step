@@ -9,6 +9,8 @@ TAILSCALE_INSTALLER_URL=https://tailscale.com/install.sh
 SYSTEM_ROOT=${DOTFILES_SYSTEM_ROOT:-}
 PROXY_SYSTEM_PROGRAM=$SYSTEM_ROOT/etc/dotfiles/dotfiles-proxy-system
 MACOS_TAILSCALE_APP=$SYSTEM_ROOT/Applications/Tailscale.app
+AWAKE_DAEMON=dotfiles.awake-on-power
+AWAKE_DAEMON_PLIST=$SYSTEM_ROOT/Library/LaunchDaemons/$AWAKE_DAEMON.plist
 SYSTEM_PROXY_BACKUP=$HOME/.local/state/dotfiles/system-proxy-before
 DONE_FILE=$HOME/.local/state/dotfiles/first-step-done
 
@@ -24,7 +26,7 @@ usage() {
   cat <<'USAGE'
 Usage: dotfiles-first-step --name NAME --user USER --authorized-key KEY
                            [--proxy http://host:port|off] [--screen-sharing]
-                           [--protect-process NAME]...
+                           [--awake-on-power] [--protect-process NAME]...
 
 Prepares a new computer so that everything else can be done over ssh: proxy,
 host name, ssh, Tailscale, and whatever later needs a password. Supports
@@ -38,7 +40,18 @@ where it stopped, and changes nothing once all is done.
   --proxy            Apply with dotfiles-proxy before anything else. Left out,
                      the current proxy settings stay as they are.
   --screen-sharing   Turn on Screen Sharing (macOS only).
+  --awake-on-power   Keep a Mac with a built-in battery awake while it is on its
+                     power adapter, also with the lid closed; on battery it
+                     sleeps as usual. Other computers ignore this. See below for
+                     how to undo it.
   --protect-process  Another process name earlyoom must not kill (Linux only).
+
+To undo --awake-on-power:
+
+  sudo launchctl bootout system/dotfiles.awake-on-power
+  sudo rm /Library/LaunchDaemons/dotfiles.awake-on-power.plist
+  sudo pmset -a disablesleep 0
+  sudo pmset -c sleep 1
 
 When all is done it writes ~/.local/state/dotfiles/first-step-done, which is
 absent while a run still has something to change.
@@ -213,6 +226,58 @@ macos_set_hostname() {
     begin_change "$name_kind is now $name"
     sudo scutil --set "$name_kind" "$name"
   done
+}
+
+macos_has_battery() {
+  pmset -g batt | grep -q InternalBattery
+}
+
+# The program is part of the plist, in a directory where whoever can change a
+# file is root already; launchd also refuses a plist that others can write.
+macos_print_awake_daemon() {
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$AWAKE_DAEMON</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>
+PLIST
+  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$work_dir/dotfiles-awake-on-power"
+  printf '</string>\n  </array>\n</dict>\n</plist>\n'
+}
+
+macos_awake_daemon_is_gone() {
+  ! launchctl print "system/$AWAKE_DAEMON" >/dev/null 2>&1
+}
+
+macos_stay_awake_on_power() {
+  macos_print_awake_daemon >"$work_dir/awake-daemon.plist"
+  if macos_awake_daemon_is_gone ||
+    ! cmp -s "$work_dir/awake-daemon.plist" "$AWAKE_DAEMON_PLIST"; then
+    begin_change 'installing what keeps it awake with the lid closed on the power adapter'
+    macos_awake_daemon_is_gone || sudo launchctl bootout "system/$AWAKE_DAEMON"
+    # It ends after bootout returns, and cannot be started again before that.
+    wait_for macos_awake_daemon_is_gone || die "the old $AWAKE_DAEMON does not end"
+    sudo install -o 0 -g 0 -m 0644 "$work_dir/awake-daemon.plist" "$AWAKE_DAEMON_PLIST"
+    sudo launchctl bootstrap system "$AWAKE_DAEMON_PLIST"
+  fi
+  idle_sleep_minutes=$(pmset -g custom | awk '
+    /^[^ ]/ { is_on_ac = /^AC Power/ }
+    is_on_ac && $1 == "sleep" { print $2 }')
+  if [ "$idle_sleep_minutes" != 0 ]; then
+    begin_change 'turning off idle sleep on the power adapter'
+    sudo pmset -c sleep 0
+  fi
 }
 
 # launchctl, because `systemsetup -setremotelogin` needs Full Disk Access.
@@ -479,6 +544,7 @@ parse_arguments() {
   proxy=
   extra_protected=
   wants_screen_sharing=false
+  wants_awake_on_power=false
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -h | --help)
@@ -487,6 +553,11 @@ parse_arguments() {
         ;;
       --screen-sharing)
         wants_screen_sharing=true
+        shift
+        continue
+        ;;
+      --awake-on-power)
+        wants_awake_on_power=true
         shift
         continue
         ;;
@@ -558,7 +629,8 @@ main() {
     https_proxy=$proxy
     export http_proxy https_proxy
   fi
-  for part in dotfiles-proxy dotfiles-proxy-system dotfiles-linux-packages; do
+  for part in dotfiles-proxy dotfiles-proxy-system dotfiles-linux-packages \
+    dotfiles-awake-on-power; do
     fetch "$RAW_URL/bin/$part" "$work_dir/$part"
   done
   [ -z "$proxy" ] ||
@@ -572,6 +644,10 @@ main() {
   sudo_refresher=$!
   ! $is_macos || caffeinate -ims -w $$ &
 
+  if $is_macos && $wants_awake_on_power && macos_has_battery; then
+    step 'Sleep'
+    macos_stay_awake_on_power
+  fi
   if [ -f "$SYSTEM_PROXY_BACKUP" ]; then
     step 'System proxy'
     begin_change 'taking back what an interrupted run changed'

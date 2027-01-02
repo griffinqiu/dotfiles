@@ -42,6 +42,11 @@ where it stopped.
 On macOS, `--screen-sharing` also turns on Screen Sharing. Letting others
 control the Mac takes one more click in System Settings, which it describes.
 
+`--awake-on-power` keeps a MacBook awake while it is on its power adapter, also
+with the lid closed; on battery it sleeps as usual. Other computers ignore it.
+It installs the daemon `dotfiles.awake-on-power`, and `--help` shows how to undo
+it.
+
 ## Proxy
 
 ```sh

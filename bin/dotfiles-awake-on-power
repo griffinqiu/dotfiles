@@ -1,0 +1,41 @@
+#!/bin/sh
+
+# Keeps a MacBook on its power adapter awake with the lid closed; on battery it
+# sleeps as usual. `pmset disablesleep` is one value for both power sources, so
+# it has to follow them. dotfiles-first-step puts this text into a launchd
+# daemon, which runs it as root: it takes no arguments and reads no files.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+is_on_adapter() {
+  pmset -g batt | grep -q "^Now drawing from 'AC Power'"
+}
+
+sleep_is_disabled() {
+  pmset -g | grep -Eq '^[[:space:]]*SleepDisabled[[:space:]]+1$'
+}
+
+# The second value is No while macOS itself would stay awake with a closed lid.
+closed_lid_means_sleep() {
+  lid=$(ioreg -r -k AppleClamshellState -d 1)
+  case "$lid" in *'"AppleClamshellState" = Yes'*) ;; *) return 1 ;; esac
+  case "$lid" in *'"AppleClamshellCausesSleep" = Yes'*) ;; *) return 1 ;; esac
+}
+
+follow_power_source() {
+  if is_on_adapter; then
+    sleep_is_disabled || pmset -a disablesleep 1
+  elif sleep_is_disabled; then
+    pmset -a disablesleep 0 || return
+    # macOS looks at the lid only when the adapter goes, which was too early.
+    ! closed_lid_means_sleep || pmset sleepnow
+  fi
+}
+
+# Prints the power source at the start and again at every change of it.
+pmset -g pslog | while IFS= read -r line; do
+  case "$line" in
+    'Now drawing from '*) follow_power_source ;;
+  esac
+done

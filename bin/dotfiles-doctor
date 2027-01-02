@@ -458,6 +458,7 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 for shell_file in \
+  "$repo_root/bin/dotfiles-awake-on-power" \
   "$repo_root/bin/dotfiles-bootstrap" \
   "$repo_root/bin/dotfiles-doctor" \
   "$repo_root/bin/dotfiles-first-step" \

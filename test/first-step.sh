@@ -30,6 +30,9 @@ write_fake() {
 
 mkdir -p "$fake_bin" "$served/bin"
 cp "$repo_root/bin/dotfiles-proxy" "$repo_root/bin/dotfiles-linux-packages" "$served/bin"
+# It sets its own PATH on purpose, so that line is edited.
+sed "s#^PATH=.*#PATH=$fake_bin:/usr/bin:/bin#" "$repo_root/bin/dotfiles-awake-on-power" \
+  >"$served/bin/dotfiles-awake-on-power"
 cp "$repo_root/Linuxfile" "$served"
 
 # Every command that could reach the real machine is replaced. TEST_STATE holds
@@ -180,9 +183,13 @@ case "$1" in
     [ ! -e "$TEST_STATE/launchctl-is-blocked" ] || exit 5
     case "$3" in
       */ssh.plist) : >"$TEST_STATE/loaded-com.openssh.sshd" ;;
+      */dotfiles.awake-on-power.plist)
+        [ -f "$3" ] && : >"$TEST_STATE/loaded-dotfiles.awake-on-power"
+        ;;
       *) : >"$TEST_STATE/loaded-com.apple.screensharing" ;;
     esac
     ;;
+  bootout) rm "$TEST_STATE/loaded-${2#system/}" ;;
   kickstart) printf 'restart %s\n' "$3" >>"$TEST_STATE/log" ;;
 esac
 FAKE
@@ -243,6 +250,39 @@ write_fake xcode-select <<'FAKE'
 [ -e "$TEST_STATE/command-line-tools" ]
 FAKE
 write_fake caffeinate </dev/null
+# Without the battery file it is a desktop, whose only power source is AC.
+write_fake pmset <<'FAKE'
+#!/bin/sh
+case "$*" in
+  '-g batt')
+    printf "Now drawing from '%s Power'\n" "$(cat "$TEST_STATE/power" 2>/dev/null || printf AC)"
+    [ ! -e "$TEST_STATE/battery" ] ||
+      printf ' -InternalBattery-0 (id=1)\t80%%; AC attached; not charging present: true\n'
+    ;;
+  '-g custom')
+    printf 'Battery Power:\n displaysleep         2\n sleep                1\n'
+    printf 'AC Power:\n displaysleep         10\n sleep                %s\n' \
+      "$(cat "$TEST_STATE/ac-sleep" 2>/dev/null || printf 1)"
+    ;;
+  -g)
+    printf 'System-wide power settings:\n SleepDisabled\t\t%s\nCurrently in use:\n sleep 1\n' \
+      "$(cat "$TEST_STATE/sleep-disabled" 2>/dev/null || printf 0)"
+    ;;
+  '-g pslog') printf "pmset is in logging mode now.\nNow drawing from 'some Power'\n" ;;
+  '-a disablesleep '[01])
+    printf '%s' "$3" >"$TEST_STATE/sleep-disabled"
+    printf 'pmset %s\n' "$*" >>"$TEST_STATE/log"
+    ;;
+  sleepnow) printf 'pmset sleepnow\n' >>"$TEST_STATE/log" ;;
+  '-c sleep 0') printf '0' >"$TEST_STATE/ac-sleep" ;;
+  *) exit 64 ;;
+esac
+FAKE
+write_fake ioreg <<'FAKE'
+#!/bin/sh
+printf '      "AppleClamshellCausesSleep" = %s\n      "AppleClamshellState" = %s\n' \
+  "$(cat "$TEST_STATE/lid-causes-sleep" 2>/dev/null || printf Yes)" "$(cat "$TEST_STATE/lid-is-closed")"
+FAKE
 write_fake open <<'FAKE'
 #!/bin/sh
 printf 'open %s\n' "$*" >>"$TEST_STATE/log"
@@ -332,6 +372,7 @@ new_machine() {
     done
   done
   [ "$TEST_OS" != Linux ] || mkdir -p "$TEST_ROOT/etc/apt/apt.conf.d"
+  [ "$TEST_OS" != Darwin ] || mkdir -p "$TEST_ROOT/Library/LaunchDaemons"
   # The root part ignores the environment on purpose, so its paths are edited.
   sed -e "s#^SYSTEM_ROOT=.*#SYSTEM_ROOT=$TEST_ROOT#" \
     -e "s#^PATH=.*#PATH=$fake_bin:/usr/bin:/bin#" \
@@ -411,7 +452,8 @@ pass 'bad arguments are refused before sudo'
 
 new_machine mac Darwin arm64
 : >"$TEST_STATE/group-com.apple.access_ssh"
-run_first_step --proxy "$TEST_PROXY" --screen-sharing --protect-process extra ||
+: >"$TEST_STATE/battery"
+run_first_step --proxy "$TEST_PROXY" --screen-sharing --awake-on-power --protect-process extra ||
   fail 'a new Mac must succeed'
 for name_kind in ComputerName HostName LocalHostName; do
   [ "$(cat "$TEST_STATE/scutil-$name_kind")" = newbox ] || fail "$name_kind is not set"
@@ -432,9 +474,61 @@ grep -qx 'networksetup -setsecurewebproxy USB LAN proxy.test 3128' "$log" ||
 ! grep -q 'networksetup.*Old' "$log" || fail 'a disabled network service must be skipped'
 ! grep -l 'Enabled: Yes' "$TEST_STATE"/system-*proxy* || fail 'the system proxy must be taken back'
 [ "$(cat "$TEST_STATE/shell")" = /bin/zsh ] || fail 'the login shell must be zsh'
+awake_plist=$TEST_ROOT/Library/LaunchDaemons/dotfiles.awake-on-power.plist
+grep -qx "sudo launchctl bootstrap system $awake_plist" "$log" || fail 'the daemon must be started'
+grep -qx 'sudo pmset -c sleep 0' "$log" || fail 'it must not sleep when idle on AC'
 [ -f "$done_file" ] || fail 'the done file is missing'
-expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --screen-sharing
+expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --screen-sharing --awake-on-power
 pass 'a new Mac is prepared, and a second run changes nothing'
+
+new_machine sleeping-macbook Darwin arm64
+: >"$TEST_STATE/battery"
+run_first_step || fail 'a MacBook must succeed'
+! grep -Eq 'sudo pmset|awake-on-power.plist' "$log" ||
+  fail 'without --awake-on-power a MacBook must sleep as before'
+new_machine desktop-mac Darwin arm64
+run_first_step --awake-on-power || fail 'a desktop Mac must succeed'
+! grep -Eq 'sudo pmset|awake-on-power.plist' "$log" ||
+  fail '--awake-on-power is only for a Mac with a battery'
+pass 'only a MacBook that is told to stay awake has its sleep changed'
+
+new_machine updated-macbook Darwin arm64
+: >"$TEST_STATE/battery"
+run_first_step --awake-on-power || fail 'a MacBook must succeed'
+awake_plist=$TEST_ROOT/Library/LaunchDaemons/dotfiles.awake-on-power.plist
+cp "$awake_plist" "$machine/current.plist"
+printf 'an older program\n' >"$awake_plist"
+: >"$log"
+run_first_step --awake-on-power || fail 'an update must succeed'
+cmp -s "$machine/current.plist" "$awake_plist" || fail 'the program must be replaced'
+[ "$(grep -o 'launchctl boot[a-z]*' "$log" | tr '\n' ' ')" = \
+  'launchctl bootout launchctl bootstrap ' ] || fail 'the old daemon must end before the new one starts'
+rm "$TEST_STATE/loaded-dotfiles.awake-on-power"
+run_first_step --awake-on-power || fail 'a stopped daemon must be started again'
+[ -e "$TEST_STATE/loaded-dotfiles.awake-on-power" ] || fail 'the daemon must run'
+expect_second_run_to_change_nothing --awake-on-power
+pass 'a changed or stopped daemon is replaced and started'
+
+# Runs the program as launchd reads it from the plist.
+awake_program=$(sed -e '1,/<string>-c</d' -e '/^<\/string>/,$d' "$awake_plist" |
+  sed -e 1d -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
+expect_power_change() {
+  printf '%s' "$1" >"$TEST_STATE/power"
+  printf '%s' "$2" >"$TEST_STATE/sleep-disabled"
+  printf '%s' "$3" >"$TEST_STATE/lid-is-closed"
+  : >"$log"
+  TEST_STATE="$TEST_STATE" /bin/sh -c "$awake_program" || fail 'the daemon failed'
+  [ "$(tr '\n' ';' <"$log")" = "$4" ] ||
+    fail "on $1, disablesleep $2, lid closed $3: $(cat "$log")"
+}
+expect_power_change AC 0 Yes 'pmset -a disablesleep 1;'
+expect_power_change AC 1 Yes ''
+expect_power_change Battery 1 No 'pmset -a disablesleep 0;'
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;pmset sleepnow;'
+expect_power_change Battery 0 Yes ''
+printf 'No' >"$TEST_STATE/lid-causes-sleep"
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;'
+pass 'a MacBook stays awake on the adapter, and sleeps when unplugged with its lid closed'
 
 new_machine used-mac Darwin arm64
 mkdir -p "$TEST_ROOT/Applications/Tailscale.app/Contents/MacOS" "$home/.ssh"
@@ -522,7 +616,8 @@ pass 'the system proxy is as it was, also after a killed run'
 # --- Linux ---
 
 new_machine linux Linux x86_64
-run_first_step --proxy "$TEST_PROXY" --screen-sharing --protect-process extra-name ||
+run_first_step --proxy "$TEST_PROXY" --screen-sharing --awake-on-power \
+  --protect-process extra-name ||
   fail 'a new Linux computer must succeed'
 [ "$(cat "$TEST_STATE/hostname")" = newbox ] || fail 'the host name is not set'
 grep -q '^127.0.1.1.*newbox.*old-name' "$TEST_ROOT/etc/hosts" ||
@@ -546,6 +641,7 @@ grep -qx "tailscale installer proxy=$TEST_PROXY" "$log" ||
   fail 'the installer must get the proxy through sudo'
 grep -qx 'tailscale up --operator=tester' "$log" || fail 'the user must be the operator'
 ! grep -q 'Screen Sharing' "$output" || fail '--screen-sharing is for macOS only'
+! grep -q pmset "$log" || fail '--awake-on-power is for macOS only'
 expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --protect-process extra-name
 pass 'a new Linux computer is prepared, and a second run changes nothing'
 
