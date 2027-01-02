@@ -6,6 +6,8 @@
 set -efu
 
 REQUIRED_LOCALE=en_US.UTF-8
+# A new machine runs its own unattended upgrades in the first minutes.
+APT_LOCK_TIMEOUT_SECONDS=600
 
 usage() {
   cat <<'EOF'
@@ -18,7 +20,8 @@ MANIFEST defaults to the repository Linuxfile.
 
   install    Install missing packages and the en_US.UTF-8 locale.
   --upgrade  Also upgrade packages that are already installed.
-  check      Read-only: print each missing package and exit 1 if any is missing.
+  check      Read-only: print each missing package, and the locale if it is
+             missing; exit 1 if anything is.
 
 DOTFILES_LINUX_PACKAGE_MANAGER=apt|dnf overrides package manager detection.
 EOF
@@ -148,6 +151,10 @@ if [ "$subcommand" = check ]; then
   for package in $missing_packages; do
     printf 'missing package: %s\n' "$package"
   done
+  if ! locale_is_available; then
+    printf 'missing locale: %s\n' "$REQUIRED_LOCALE"
+    exit 1
+  fi
   [ -z "$missing_packages" ]
   exit
 fi
@@ -160,7 +167,8 @@ case "$package_manager" in
       printf 'Installing apt packages:%s\n' "$(printf ' %s' $install_targets)"
       run_as_root apt-get update
       run_as_root env DEBIAN_FRONTEND=noninteractive \
-        apt-get install -y --no-install-recommends $install_targets
+        apt-get -o "DPkg::Lock::Timeout=$APT_LOCK_TIMEOUT_SECONDS" \
+        install -y --no-install-recommends $install_targets
     fi
     ;;
   dnf)

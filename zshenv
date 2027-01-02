@@ -4,6 +4,9 @@ local _old_path="$PATH"
 # inherits from tmuxinator. Set here so non-interactive SSH sessions see it too.
 export TMUXINATOR_CONFIG="$HOME/.config/bootmux/projects"
 
+# Written by bin/dotfiles-proxy; absent on machines it never configured.
+[[ -f ~/.config/dotfiles/proxy.sh ]] && source ~/.config/dotfiles/proxy.sh
+
 # Local config
 [[ -f ~/.zshenv.local ]] && source ~/.zshenv.local
 

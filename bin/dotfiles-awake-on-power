@@ -1,0 +1,74 @@
+#!/bin/sh
+
+# Keeps a MacBook on its power adapter awake with the lid closed; on battery it
+# sleeps as usual. `pmset disablesleep` is one value for both power sources, so
+# it has to follow them. dotfiles-first-step puts this text into a launchd
+# daemon, which runs it as root: it takes no arguments and reads no files.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+KERNEL_SECONDS=10
+SLEEP_ATTEMPTS=3
+FALL_ASLEEP_SECONDS=15
+
+is_on_adapter() {
+  pmset -g batt | grep -q "^Now drawing from 'AC Power'"
+}
+
+kernel_says() {
+  ioreg -r -c IOPMrootDomain -d 1 | grep -q "^ *\"$1\" = Yes\$"
+}
+
+# Not from `pmset -g`: that shows the setting, which the kernel gets to know
+# later, and until then it refuses to sleep.
+sleep_is_disabled() {
+  kernel_says SleepDisabled
+}
+
+# AppleClamshellCausesSleep next to it is not asked: it can stay No after the
+# adapter is gone, and the Mac would be left awake on battery.
+lid_is_closed() {
+  kernel_says AppleClamshellState
+}
+
+wait_until_sleep_is_allowed() {
+  seconds=0
+  while sleep_is_disabled && [ "$seconds" -lt "$KERNEL_SECONDS" ]; do
+    sleep 1
+    seconds=$((seconds + 1))
+  done
+}
+
+# macOS looks at the lid only when the adapter goes, which was too early.
+sleep_if_lid_is_closed() {
+  last_sleep=$(sysctl -n kern.sleeptime)
+  attempt=0
+  while [ "$attempt" -lt "$SLEEP_ATTEMPTS" ]; do
+    wait_until_sleep_is_allowed
+    # Any of these may have changed during the wait.
+    if is_on_adapter || ! lid_is_closed ||
+      [ "$(sysctl -n kern.sleeptime)" != "$last_sleep" ]; then
+      return
+    fi
+    pmset sleepnow
+    sleep "$FALL_ASLEEP_SECONDS"
+    attempt=$((attempt + 1))
+  done
+}
+
+follow_power_source() {
+  if is_on_adapter; then
+    sleep_is_disabled || pmset -a disablesleep 1
+  elif sleep_is_disabled; then
+    pmset -a disablesleep 0 || return
+    sleep_if_lid_is_closed
+  fi
+}
+
+# Prints the power source at the start and again at every change of it.
+pmset -g pslog | while IFS= read -r line; do
+  case "$line" in
+    'Now drawing from '*) follow_power_source ;;
+  esac
+done

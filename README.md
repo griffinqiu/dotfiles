@@ -29,6 +29,59 @@ runtime, and plugin installation requires network access.
 On Linux, switch the login shell to zsh once with `chsh -s "$(command -v zsh)"`;
 Bootstrap reminds you when it is not, but never changes it itself.
 
+## A new computer
+
+`bin/dotfiles-first-step` comes before all of this: it takes a computer from its
+first login to one that can be managed over ssh, and asks for the password once.
+It sets the proxy, ssh and its key, Tailscale, the host name, and everything
+Bootstrap would later need `sudo` for. It runs from one pasted line, without a
+checkout; `dotfiles-first-step --help` prints that line. It supports
+Apple-silicon macOS and x86_64 Linux with `apt`. Running it again continues
+where it stopped.
+
+`--name` is the name in the tailnet. `--computer-name` gives the computer itself
+another one, which may have capitals.
+
+On macOS, `--screen-sharing` also turns on Screen Sharing. Letting others
+control the Mac takes one more click in System Settings, which it describes.
+
+`--awake-on-power` keeps a MacBook awake while it is on its power adapter, also
+with the lid closed; on battery it sleeps as usual. Other computers ignore it.
+It installs the daemon `dotfiles.awake-on-power`, and `--help` shows how to undo
+it.
+
+`--rosetta` installs Rosetta on an Apple-silicon Mac, so that no window asks for
+it later. Using it accepts Apple's Rosetta software license agreement.
+
+## Proxy
+
+```sh
+dotfiles-proxy http://host:port   # or: off
+```
+
+This covers shells (and so Git, Homebrew, and agents started in them), `apt`,
+Docker with its builds and containers, OrbStack, and the Tailscale daemon.
+localhost, private addresses, and the tailnet stay direct. Git over ssh does not
+use an HTTP proxy; use HTTPS remotes where there is no direct way out. A changed
+value restarts the Docker and Tailscale daemons; running programs keep their old
+setting.
+
+On Linux, builds and new containers get the proxy from `~/.docker/config.json`,
+where everything else stays as it is. They reach each other by name through the
+proxy too, so add such names to `proxies.default.noProxy` there. A proxy on
+localhost is not given to them, because they cannot reach it. OrbStack passes
+its own proxy on to containers. Its list of direct hosts is completed, never
+shortened; `dotfiles-proxy --direct-hosts` does only that, for a Mac whose proxy
+is set elsewhere.
+
+Once it has run, even with `off`, the local-proxy aliases in `aliases` step
+aside. On a machine where it never ran, nothing changes. The part that needs
+root runs without a password through a sudoers rule, which
+`dotfiles-first-step` or `dotfiles-proxy --install` sets up: the program
+`/etc/dotfiles/dotfiles-proxy-system` and the rule
+`/etc/sudoers.d/dotfiles-proxy`. Both are refused if anyone but root could
+replace the program.
+
 ## Bootstrap
 
 With no options, Bootstrap runs the following components in order:
