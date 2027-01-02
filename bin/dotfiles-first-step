@@ -26,7 +26,7 @@ usage() {
   cat <<'USAGE'
 Usage: dotfiles-first-step --name NAME --user USER --authorized-key KEY
                            [--computer-name NAME] [--proxy http://host:port|off]
-                           [--screen-sharing] [--awake-on-power]
+                           [--screen-sharing] [--awake-on-power] [--rosetta]
                            [--protect-process NAME]...
 
 Prepares a new computer so that everything else can be done over ssh: proxy,
@@ -48,6 +48,10 @@ where it stopped, and changes nothing once all is done.
                      power adapter, also with the lid closed; on battery it
                      sleeps as usual. Other computers ignore this. See below for
                      how to undo it.
+  --rosetta          Install Rosetta, which runs Intel programs, so that no
+                     window asks for it later. This accepts Apple's Rosetta
+                     software license agreement on behalf of whoever uses this
+                     computer. Only for Apple-silicon Macs, others ignore it.
   --protect-process  Another process name earlyoom must not kill (Linux only).
 
 To undo --awake-on-power:
@@ -345,7 +349,8 @@ macos_read_system_proxy() {
   done <"$work_dir/services"
 }
 
-# softwareupdate fetches the Command Line Tools and only knows this setting.
+# softwareupdate fetches Rosetta and the Command Line Tools, and only knows this
+# setting.
 # The backup comes first and survives a killed run, which the next one undoes.
 macos_change_system_proxy() {
   mkdir -p "$(dirname -- "$SYSTEM_PROXY_BACKUP")"
@@ -384,13 +389,30 @@ macos_has_system_proxy() {
   scutil --proxy | grep -Eq '(HTTPSEnable|ProxyAutoConfigEnable) : 1'
 }
 
+macos_borrow_system_proxy() {
+  if [ -n "$proxy" ] && [ "$proxy" != off ] && ! macos_has_system_proxy; then
+    macos_change_system_proxy
+  fi
+}
+
+macos_has_rosetta() {
+  arch -x86_64 /usr/bin/true 2>/dev/null
+}
+
+macos_install_rosetta() {
+  macos_has_rosetta && return 0
+  begin_change "installing it, which accepts Apple's license agreement for it"
+  macos_borrow_system_proxy
+  sudo softwareupdate --install-rosetta --agree-to-license </dev/null
+  macos_restore_system_proxy
+  macos_has_rosetta || die 'Rosetta is still missing; run: softwareupdate --install-rosetta'
+}
+
 macos_install_homebrew() {
   if ! command -v brew >/dev/null 2>&1; then
     begin_change 'installing Homebrew and the Command Line Tools; this takes minutes'
     fetch "$HOMEBREW_INSTALLER_URL" "$work_dir/homebrew.sh"
-    if [ -n "$proxy" ] && [ "$proxy" != off ] && ! macos_has_system_proxy; then
-      macos_change_system_proxy
-    fi
+    macos_borrow_system_proxy
     # No stdin, or a failed install asks for a click in a window.
     NONINTERACTIVE=1 /bin/bash "$work_dir/homebrew.sh" </dev/null
     macos_restore_system_proxy
@@ -555,6 +577,7 @@ parse_arguments() {
   extra_protected=
   wants_screen_sharing=false
   wants_awake_on_power=false
+  wants_rosetta=false
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -h | --help)
@@ -568,6 +591,11 @@ parse_arguments() {
         ;;
       --awake-on-power)
         wants_awake_on_power=true
+        shift
+        continue
+        ;;
+      --rosetta)
+        wants_rosetta=true
         shift
         continue
         ;;
@@ -682,6 +710,10 @@ main() {
     if $wants_screen_sharing; then
       step 'Screen Sharing'
       macos_start_screen_sharing
+    fi
+    if $wants_rosetta; then
+      step 'Rosetta'
+      macos_install_rosetta
     fi
     step 'Homebrew'
     macos_install_homebrew

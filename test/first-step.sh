@@ -261,6 +261,17 @@ write_fake xcode-select <<'FAKE'
 #!/bin/sh
 [ -e "$TEST_STATE/command-line-tools" ]
 FAKE
+write_fake arch <<'FAKE'
+#!/bin/sh
+[ "$*" = '-x86_64 /usr/bin/true' ] && [ -e "$TEST_STATE/rosetta" ]
+FAKE
+# The real one can report success without having installed anything.
+write_fake softwareupdate <<'FAKE'
+#!/bin/sh
+[ "$*" = '--install-rosetta --agree-to-license' ] || exit 64
+sed -n 's/^Server: /softwareupdate proxy=/p' "$TEST_STATE/system-securewebproxy Wi-Fi" >>"$TEST_STATE/log"
+[ -e "$TEST_STATE/rosetta-fails" ] || : >"$TEST_STATE/rosetta"
+FAKE
 write_fake caffeinate </dev/null
 # Without the battery file it is a desktop, whose only power source is AC.
 write_fake pmset <<'FAKE'
@@ -468,8 +479,8 @@ pass 'bad arguments are refused before sudo'
 new_machine mac Darwin arm64
 : >"$TEST_STATE/group-com.apple.access_ssh"
 : >"$TEST_STATE/battery"
-run_first_step --proxy "$TEST_PROXY" --screen-sharing --awake-on-power --protect-process extra ||
-  fail 'a new Mac must succeed'
+run_first_step --proxy "$TEST_PROXY" --screen-sharing --awake-on-power --rosetta \
+  --protect-process extra || fail 'a new Mac must succeed'
 for name_kind in ComputerName HostName LocalHostName; do
   [ "$(cat "$TEST_STATE/scutil-$name_kind")" = newbox ] || fail "$name_kind is not set"
 done
@@ -493,7 +504,10 @@ awake_plist=$TEST_ROOT/Library/LaunchDaemons/dotfiles.awake-on-power.plist
 grep -qx "sudo launchctl bootstrap system $awake_plist" "$log" || fail 'the daemon must be started'
 grep -qx 'sudo pmset -c sleep 0' "$log" || fail 'it must not sleep when idle on AC'
 [ -f "$done_file" ] || fail 'the done file is missing'
-expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --screen-sharing --awake-on-power
+grep -qx 'sudo softwareupdate --install-rosetta --agree-to-license' "$log" ||
+  fail 'Rosetta must be installed without a question'
+grep -qx 'softwareupdate proxy=proxy.test' "$log" || fail 'softwareupdate needs the system proxy'
+expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --screen-sharing --awake-on-power --rosetta
 pass 'a new Mac is prepared, and a second run changes nothing'
 
 new_machine sleeping-macbook Darwin arm64
@@ -506,6 +520,14 @@ run_first_step --awake-on-power || fail 'a desktop Mac must succeed'
 ! grep -Eq 'sudo pmset|awake-on-power.plist' "$log" ||
   fail '--awake-on-power is only for a Mac with a battery'
 pass 'only a MacBook that is told to stay awake has its sleep changed'
+
+! grep -q softwareupdate "$log" || fail 'without --rosetta its license must not be accepted'
+: >"$TEST_STATE/rosetta-fails"
+! run_first_step --rosetta || fail 'a missing Rosetta must stop the run'
+grep -q 'Stopped at "Rosetta"' "$output" || fail 'the failed step must be named'
+rm "$TEST_STATE/rosetta-fails"
+run_first_step --rosetta || fail 'the next run must continue'
+pass 'Rosetta is installed only on request, and looked for afterwards'
 
 new_machine updated-macbook Darwin arm64
 : >"$TEST_STATE/battery"
@@ -655,7 +677,7 @@ pass 'the system proxy is as it was, also after a killed run'
 # --- Linux ---
 
 new_machine linux Linux x86_64
-run_first_step --proxy "$TEST_PROXY" --screen-sharing --awake-on-power \
+run_first_step --proxy "$TEST_PROXY" --screen-sharing --awake-on-power --rosetta \
   --computer-name Testers-NewBox --protect-process extra-name ||
   fail 'a new Linux computer must succeed'
 [ "$(cat "$TEST_STATE/hostname")" = Testers-NewBox ] || fail 'the host name is not set'
@@ -683,6 +705,7 @@ grep -qx "tailscale installer proxy=$TEST_PROXY" "$log" ||
 grep -qx 'tailscale up --hostname=newbox --operator=tester' "$log" || fail 'the user must be the operator'
 ! grep -q 'Screen Sharing' "$output" || fail '--screen-sharing is for macOS only'
 ! grep -q pmset "$log" || fail '--awake-on-power is for macOS only'
+! grep -q softwareupdate "$log" || fail '--rosetta is for macOS only'
 expect_second_run_to_change_nothing --proxy "$TEST_PROXY" --computer-name Testers-NewBox \
   --protect-process extra-name
 pass 'a new Linux computer is prepared, and a second run changes nothing'

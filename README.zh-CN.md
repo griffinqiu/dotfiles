@@ -44,6 +44,9 @@ macOS上加`--screen-sharing`还会打开屏幕共享。要让别人能控制这
 `--awake-on-power`让MacBook插着电源时一直不睡眠，合上盖子也不睡；用电池时照常睡眠。别的
 电脑忽略它。它会装一个后台服务`dotfiles.awake-on-power`，怎么撤掉见`--help`。
 
+`--rosetta`在Apple芯片的Mac上装好Rosetta，以后不会再弹窗询问。加上它就表示接受Apple的
+Rosetta软件许可协议。
+
 ## 代理
 
 ```sh

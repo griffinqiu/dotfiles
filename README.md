@@ -50,6 +50,9 @@ with the lid closed; on battery it sleeps as usual. Other computers ignore it.
 It installs the daemon `dotfiles.awake-on-power`, and `--help` shows how to undo
 it.
 
+`--rosetta` installs Rosetta on an Apple-silicon Mac, so that no window asks for
+it later. Using it accepts Apple's Rosetta software license agreement.
+
 ## Proxy
 
 ```sh
