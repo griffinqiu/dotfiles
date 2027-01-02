@@ -29,6 +29,36 @@ runtime, and plugin installation requires network access.
 On Linux, switch the login shell to zsh once with `chsh -s "$(command -v zsh)"`;
 Bootstrap reminds you when it is not, but never changes it itself.
 
+## A new computer
+
+`bin/dotfiles-first-step` comes before all of this: it takes a computer from its
+first login to one that can be managed over ssh, and asks for the password once.
+It sets the proxy, host name, ssh and its key, Tailscale, and everything
+Bootstrap would later need `sudo` for. It runs from one pasted line, without a
+checkout; `dotfiles-first-step --help` prints that line. It supports
+Apple-silicon macOS and x86_64 Linux with `apt`. Running it again continues
+where it stopped.
+
+On macOS, `--screen-sharing` also turns on Screen Sharing. Letting others
+control the Mac takes one more click in System Settings, which it describes.
+
+## Proxy
+
+```sh
+dotfiles-proxy http://host:port   # or: off
+```
+
+This covers shells (and so Git, Homebrew, and agents started in them), `apt`,
+Docker or OrbStack, and the Tailscale daemon. localhost, private addresses, and
+the tailnet stay direct. Git over ssh does not use an HTTP proxy; use HTTPS
+remotes where there is no direct way out. A changed value restarts the Docker
+and Tailscale daemons; running programs keep their old setting.
+
+Once it has run, even with `off`, the local-proxy aliases in `aliases` step
+aside. On a machine where it never ran, nothing changes. The part that needs
+root runs without a password through a sudoers rule, which
+`dotfiles-first-step` or `dotfiles-proxy --install` sets up.
+
 ## Bootstrap
 
 With no options, Bootstrap runs the following components in order:

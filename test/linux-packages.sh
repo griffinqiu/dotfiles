@@ -96,16 +96,23 @@ run_packages() {
     "$repo_root/bin/dotfiles-linux-packages" "$@"
 }
 
-if check_output=$(TEST_INSTALLED=alpha run_packages apt check "$manifest"); then
+if check_output=$(TEST_INSTALLED=alpha TEST_LOCALES=en_US.utf8 run_packages apt check "$manifest"); then
   fail 'check must fail while packages are missing'
 fi
 [ "$check_output" = $'missing package: build-essential\nmissing package: apt-only' ] ||
   fail "apt check must list missing apt packages, got: $check_output"
-TEST_INSTALLED='alpha build-essential apt-only' run_packages apt check "$manifest" >/dev/null ||
+TEST_INSTALLED='alpha build-essential apt-only' TEST_LOCALES=en_US.utf8 \
+  run_packages apt check "$manifest" >/dev/null ||
   fail 'check must pass once every package is installed'
+if check_output=$(TEST_INSTALLED='alpha build-essential apt-only' \
+  run_packages apt check "$manifest"); then
+  fail 'check must fail while the locale is missing'
+fi
+[ "$check_output" = 'missing locale: en_US.UTF-8' ] ||
+  fail "check must name the missing locale, got: $check_output"
 pass 'apt check lists missing packages from the first column'
 
-if check_output=$(TEST_INSTALLED=alpha-dnf run_packages dnf check "$manifest"); then
+if check_output=$(TEST_INSTALLED=alpha-dnf TEST_LOCALES=en_US.utf8 run_packages dnf check "$manifest"); then
   fail 'dnf check must fail while packages are missing'
 fi
 [ "$check_output" = $'missing package: gcc\nmissing package: gcc-c++' ] ||
@@ -117,8 +124,8 @@ TEST_INSTALLED=alpha TEST_LOCALES=en_US.utf8 \
   run_packages apt install "$manifest" >/dev/null
 expected_log='sudo:-- apt-get update
 apt-get:update frontend=
-sudo:-- env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential apt-only
-apt-get:install -y --no-install-recommends build-essential apt-only frontend=noninteractive'
+sudo:-- env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends build-essential apt-only
+apt-get:-o DPkg::Lock::Timeout=600 install -y --no-install-recommends build-essential apt-only frontend=noninteractive'
 [ "$(cat "$test_log")" = "$expected_log" ] ||
   fail "apt install must install only missing packages through sudo, got: $(cat "$test_log")"
 pass 'apt install updates indexes and installs only missing packages through sudo'
@@ -131,7 +138,7 @@ TEST_INSTALLED='alpha build-essential apt-only' TEST_LOCALES=en_US.UTF-8 \
 : >"$test_log"
 TEST_INSTALLED='alpha build-essential apt-only' TEST_LOCALES=en_US.UTF-8 \
   run_packages apt install --upgrade "$manifest" >/dev/null
-grep -Fqx 'apt-get:install -y --no-install-recommends alpha build-essential apt-only frontend=noninteractive' \
+grep -Fqx 'apt-get:-o DPkg::Lock::Timeout=600 install -y --no-install-recommends alpha build-essential apt-only frontend=noninteractive' \
   "$test_log" || fail 'apt --upgrade must reinstall every listed package'
 pass 'apt install is idempotent and --upgrade covers every listed package'
 
@@ -141,7 +148,7 @@ TEST_UID=0 TEST_INSTALLED=alpha TEST_LOCALES=en_US.utf8 \
 if grep -q '^sudo:' "$test_log"; then
   fail 'root must run the package manager without sudo'
 fi
-grep -q '^apt-get:install' "$test_log" || fail 'root must still install packages'
+grep -q '^apt-get:.* install ' "$test_log" || fail 'root must still install packages'
 pass 'root installs packages without sudo'
 
 : >"$test_log"

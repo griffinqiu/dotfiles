@@ -28,6 +28,32 @@ Bootstrap不会安装Homebrew，也不会自动运行Doctor。首次安装软件
 Linux上需要手动执行一次`chsh -s "$(command -v zsh)"`把登录shell换成zsh；
 Bootstrap发现不是zsh时会提示，但不会替你修改。
 
+## 新电脑
+
+`bin/dotfiles-first-step`排在这一切之前：把一台刚能登录的电脑变成可以通过ssh管理的
+电脑，密码只输一次。它设置代理、主机名、ssh和公钥、Tailscale，并提前做完Bootstrap
+以后需要`sudo`的事。它由粘贴的一行命令运行，不需要先有checkout；
+`dotfiles-first-step --help`会打印这一行。支持Apple芯片的macOS和使用`apt`的x86_64
+Linux。再次运行会从停下的地方继续。
+
+macOS上加`--screen-sharing`还会打开屏幕共享。要让别人能控制这台Mac，还需在系统设置里
+点一下，脚本会说明点哪里。
+
+## 代理
+
+```sh
+dotfiles-proxy http://host:port   # 或者：off
+```
+
+它覆盖shell（以及从中启动的Git、Homebrew和agent）、`apt`、Docker或OrbStack，以及
+Tailscale守护进程。localhost、内网地址和tailnet始终直连。走ssh的Git不经过HTTP代理；
+没有直连出口时请用HTTPS远程地址。值有变化时会重启Docker和Tailscale守护进程；已经在
+运行的程序保持原来的设置。
+
+运行过之后（包括`off`），`aliases`里指向本地代理的别名会自动让开；从未运行过的机器
+不受影响。需要root的部分通过一条sudoers规则免密运行，由`dotfiles-first-step`或
+`dotfiles-proxy --install`安装。
+
 ## Bootstrap
 
 不带参数时，Bootstrap按顺序运行以下组件：

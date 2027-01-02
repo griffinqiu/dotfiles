@@ -222,12 +222,6 @@ if $is_linux; then
   else
     warn "login shell is ${login_shell:-unknown}, not zsh"
   fi
-
-  if locale -a 2>/dev/null | grep -Eiq '^en_US\.utf-?8$'; then
-    ok 'locale: en_US.UTF-8'
-  else
-    fail 'missing locale: en_US.UTF-8 (run the packages component)'
-  fi
 else
   # Ghostty ships as a GUI cask with no `binary` artifact, so its CLI reaches
   # PATH only through a symlink nothing manages. Check the bundle instead.
@@ -466,7 +460,10 @@ fi
 for shell_file in \
   "$repo_root/bin/dotfiles-bootstrap" \
   "$repo_root/bin/dotfiles-doctor" \
+  "$repo_root/bin/dotfiles-first-step" \
   "$repo_root/bin/dotfiles-linux-packages" \
+  "$repo_root/bin/dotfiles-proxy" \
+  "$repo_root/bin/dotfiles-proxy-system" \
   "$repo_root/bin/dotfiles-prune-links" \
   "$repo_root/bin/ai-commit-suggest" \
   "$repo_root/bin/git-default-branch" \

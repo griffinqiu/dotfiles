@@ -1,0 +1,189 @@
+#!/bin/sh
+
+set -efu
+
+# Non-interactive ssh on macOS starts without the directories orbctl is in.
+PATH=$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.orbstack/bin
+export PATH
+
+ENVIRONMENT_FILE=$HOME/.config/dotfiles/proxy.sh
+SYSTEM_PROGRAM=${DOTFILES_SYSTEM_ROOT:-}/usr/local/libexec/dotfiles-proxy-system
+SUDOERS_FILE=${DOTFILES_SYSTEM_ROOT:-}/etc/sudoers.d/dotfiles-proxy
+MACOS_TAILSCALED_PLIST=${DOTFILES_SYSTEM_ROOT:-}/Library/LaunchDaemons/homebrew.mxcl.tailscale.plist
+REACHABILITY_URL=https://github.com
+REACHABILITY_TIMEOUT_SECONDS=20
+# dotfiles-bootstrap removes a ~/.zshenv that is exactly this line.
+ZSHENV_STUB='. "$HOME/.config/dotfiles/proxy.sh" # dotfiles-proxy, until dotfiles links ~/.zshenv'
+
+usage() {
+  cat <<'USAGE'
+Usage: dotfiles-proxy URL|off
+       dotfiles-proxy --check URL|off
+       dotfiles-proxy --install
+
+Sends this machine's traffic through the HTTP proxy at URL (http://host:port),
+or directly with "off": shells (so also Git, Homebrew, and everything else they
+start), apt, Docker, and the Tailscale daemon. localhost, private addresses,
+and the tailnet always stay direct. Running programs keep their old setting,
+except the Docker and Tailscale daemons: a changed value restarts both, and
+with Docker its containers.
+
+  --check    Exit 1 if applying the value would change anything.
+  --install  Install the root-owned part and the sudoers rule that lets this
+             user run it without a password. Asks for the sudo password;
+             dotfiles-first-step does this on a new machine.
+USAGE
+}
+
+die() {
+  printf 'dotfiles-proxy: %s\n' "$*" >&2
+  exit 2
+}
+
+resolve_script_dir() {
+  script_path=$0
+  while [ -L "$script_path" ]; do
+    script_dir=$(CDPATH='' cd -P -- "$(dirname -- "$script_path")" && pwd)
+    script_path=$(readlink "$script_path")
+    case "$script_path" in
+      /*) ;;
+      *) script_path=$script_dir/$script_path ;;
+    esac
+  done
+  CDPATH='' cd -P -- "$(dirname -- "$script_path")" && pwd
+}
+
+install_system_program() {
+  sudo mkdir -p "$(dirname -- "$SYSTEM_PROGRAM")" "$(dirname -- "$SUDOERS_FILE")"
+  sudoers_tmp=$(mktemp "${TMPDIR:-/tmp}/dotfiles-proxy-sudoers.XXXXXX")
+  trap 'rm -f -- "$sudoers_tmp"' EXIT
+  printf '%s ALL=(root) NOPASSWD: %s\n' "$(id -un)" "$SYSTEM_PROGRAM" >"$sudoers_tmp"
+  # A sudoers file that does not parse can lock everyone out of sudo.
+  sudo visudo -c -f "$sudoers_tmp" >/dev/null ||
+    die 'the sudoers rule does not parse; nothing was installed'
+  sudo install -o 0 -g 0 -m 0440 "$sudoers_tmp" "$SUDOERS_FILE"
+  # Last, so that its presence means the whole install finished.
+  sudo install -o 0 -g 0 -m 0755 "$system_source" "$SYSTEM_PROGRAM"
+  printf 'Installed %s\n' "$SYSTEM_PROGRAM"
+}
+
+system_program_is_needed() {
+  [ "$(uname -s)" = Linux ] || [ -f "$MACOS_TAILSCALED_PLIST" ] ||
+    [ -x "$SYSTEM_PROGRAM" ]
+}
+
+require_proxy_answers() {
+  if command -v curl >/dev/null 2>&1; then
+    https_proxy=$proxy no_proxy='' curl -fsSL -o /dev/null \
+      --max-time "$REACHABILITY_TIMEOUT_SECONDS" "$REACHABILITY_URL"
+  else
+    https_proxy=$proxy no_proxy='' wget -q -O /dev/null --tries=1 \
+      --timeout="$REACHABILITY_TIMEOUT_SECONDS" "$REACHABILITY_URL"
+  fi || die "cannot open $REACHABILITY_URL through $proxy; nothing was changed"
+}
+
+# "off" also unsets: Herdr's server hands its own, older environment to new
+# panes. The file staying behind is what tells `aliases` the choice was made.
+environment_content() {
+  printf '%s\n' \
+    '# Written by dotfiles-proxy; change it with that command.' \
+    'unset http_proxy https_proxy all_proxy no_proxy' \
+    'unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY'
+  [ -z "$proxy_variables" ] ||
+    printf '%s\n' "$proxy_variables" | sed 's/.*/export "&"/'
+}
+
+environment_is_settled() {
+  [ -f "$ENVIRONMENT_FILE" ] &&
+    [ "$(cat "$ENVIRONMENT_FILE")" = "$(environment_content)" ]
+}
+
+zshenv_loads_environment() {
+  grep -qF '.config/dotfiles/proxy.sh' "$HOME/.zshenv" 2>/dev/null
+}
+
+orbstack_proxy=auto
+orbstack_is_settled() {
+  command -v orbctl >/dev/null 2>&1 || return 0
+  [ "$(orbctl config get network_proxy)" = "$orbstack_proxy" ] || return 1
+  [ -z "$direct_hosts" ] ||
+    [ "$(orbctl config get network.proxy.exclude)" = "$direct_hosts" ]
+}
+
+everything_is_settled() {
+  environment_is_settled && zshenv_loads_environment && orbstack_is_settled ||
+    return 1
+  ! system_program_is_needed || sh "$system_source" --check "$proxy"
+}
+
+script_dir=$(resolve_script_dir)
+system_source=$script_dir/dotfiles-proxy-system
+[ -f "$system_source" ] || die "missing $system_source"
+
+check_only=false
+case "${1:-}" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  --install)
+    [ "$#" -eq 1 ] || die '--install takes no value'
+    install_system_program
+    exit 0
+    ;;
+  --check)
+    check_only=true
+    shift
+    ;;
+esac
+[ "$#" -eq 1 ] || {
+  usage >&2
+  exit 2
+}
+proxy=$1
+
+proxy_variables=$(sh "$system_source" --print "$proxy") || exit 2
+direct_hosts=$(printf '%s\n' "$proxy_variables" | sed -n 's/^no_proxy=//p')
+[ "$proxy" = off ] || orbstack_proxy=$proxy
+
+if $check_only; then
+  everything_is_settled
+  exit
+fi
+if everything_is_settled; then
+  printf 'Proxy is already %s\n' "$proxy"
+  exit 0
+fi
+
+if system_program_is_needed; then
+  [ -x "$SYSTEM_PROGRAM" ] ||
+    die "the root part is not installed; run once in a terminal: $script_dir/dotfiles-proxy --install"
+  cmp -s "$system_source" "$SYSTEM_PROGRAM" ||
+    die "the installed root part is not this version; run once in a terminal: $script_dir/dotfiles-proxy --install"
+fi
+if [ -e "$HOME/.zshenv" ] && ! zshenv_loads_environment; then
+  die "$HOME/.zshenv does not load $ENVIRONMENT_FILE; update dotfiles or add: $ZSHENV_STUB"
+fi
+[ "$proxy" = off ] || require_proxy_answers
+
+if ! environment_is_settled; then
+  mkdir -p "$(dirname -- "$ENVIRONMENT_FILE")"
+  environment_content >"$ENVIRONMENT_FILE.new"
+  mv -f "$ENVIRONMENT_FILE.new" "$ENVIRONMENT_FILE"
+  printf 'Updated %s\n' "$ENVIRONMENT_FILE"
+fi
+zshenv_loads_environment || printf '%s\n' "$ZSHENV_STUB" >"$HOME/.zshenv"
+
+if ! command -v orbctl >/dev/null 2>&1; then
+  [ "$(uname -s)" != Darwin ] ||
+    printf '%s\n' 'OrbStack is not installed; skipped. Run this again after installing it.'
+elif ! orbstack_is_settled; then
+  orbctl config set network_proxy "$orbstack_proxy"
+  [ -z "$direct_hosts" ] ||
+    orbctl config set network.proxy.exclude "$direct_hosts"
+  printf 'Updated OrbStack\n'
+fi
+
+# Last, because restarting tailscaled can drop the connection this runs over.
+! system_program_is_needed || sudo -n "$SYSTEM_PROGRAM" "$proxy"
+printf 'Proxy is now %s\n' "$proxy"

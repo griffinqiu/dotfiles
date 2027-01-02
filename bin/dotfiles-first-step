@@ -1,0 +1,594 @@
+#!/bin/sh
+
+set -efu
+
+RAW_URL=${DOTFILES_RAW_URL:-https://raw.githubusercontent.com/griffinqiu/dotfiles/master}
+HOMEBREW_INSTALLER_URL=https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh
+TAILSCALE_INSTALLER_URL=https://tailscale.com/install.sh
+
+SYSTEM_ROOT=${DOTFILES_SYSTEM_ROOT:-}
+PROXY_SYSTEM_PROGRAM=$SYSTEM_ROOT/usr/local/libexec/dotfiles-proxy-system
+MACOS_TAILSCALE_APP=$SYSTEM_ROOT/Applications/Tailscale.app
+DONE_FILE=$HOME/.local/state/dotfiles/first-step-done
+
+SSH_PORT=22
+SCREEN_SHARING_PORT=5900
+PORT_TIMEOUT_SECONDS=5
+SUDO_REFRESH_SECONDS=50
+TAILSCALE_WAIT_SECONDS=30
+MAX_HOSTNAME_LENGTH=63
+EARLYOOM_PROTECTED='herdr|sshd|sshd-session|systemd|systemd-.*|claude|codex|tailscaled|Xorg'
+
+usage() {
+  cat <<'USAGE'
+Usage: dotfiles-first-step --name NAME --user USER --authorized-key KEY
+                           [--proxy http://host:port|off] [--screen-sharing]
+                           [--protect-process NAME]...
+
+Prepares a new computer so that everything else can be done over ssh: proxy,
+host name, ssh, Tailscale, and whatever later needs a password. Supports
+Apple-silicon macOS and x86_64 Linux with apt. Asks for the sudo password once.
+Every step looks before it acts, so running the same line again continues
+where it stopped, and changes nothing once all is done.
+
+  --name             Host name, and the name in the tailnet.
+  --user             The user name this computer must have; refused otherwise.
+  --authorized-key   One public key line allowed to log in over ssh.
+  --proxy            Apply with dotfiles-proxy before anything else. Left out,
+                     the current proxy settings stay as they are.
+  --screen-sharing   Turn on Screen Sharing (macOS only).
+  --protect-process  Another process name earlyoom must not kill (Linux only).
+
+When all is done it writes ~/.local/state/dotfiles/first-step-done, which is
+absent while a run still has something to change.
+
+Paste this in a terminal on the new computer:
+
+  (R=https://raw.githubusercontent.com/griffinqiu/dotfiles/master; F=$(mktemp) && if command -v curl >/dev/null; then curl -fsSLo "$F" "$R/bin/dotfiles-first-step"; else wget -qO "$F" "$R/bin/dotfiles-first-step"; fi && DOTFILES_RAW_URL="$R" sh "$F" --name NAME --user USER --authorized-key 'KEY')
+
+Behind a proxy, start it with "(export https_proxy=http://host:port; R=" and
+add --proxy http://host:port. Every other file comes from the same R.
+USAGE
+}
+
+die() {
+  printf 'dotfiles-first-step: %s\n' "$*" >&2
+  exit 2
+}
+
+# --- Progress ---------------------------------------------------------------
+
+current_step=
+step() {
+  current_step=$1
+  printf '==> %s\n' "$1"
+}
+
+begin_change() {
+  rm -f "$DONE_FILE"
+  printf '    %s\n' "$1"
+}
+
+work_dir=
+sudo_refresher=
+system_proxy_is_temporary=false
+on_exit() {
+  exit_status=$?
+  trap - EXIT
+  ! $system_proxy_is_temporary || set_macos_system_proxy_state off || :
+  [ -z "$sudo_refresher" ] || kill "$sudo_refresher" 2>/dev/null || :
+  [ -z "$work_dir" ] || rm -rf -- "$work_dir"
+  if [ "$exit_status" -ne 0 ] && [ -n "$current_step" ]; then
+    printf '\nStopped at "%s"; the reason is above. Run the same line again to continue from there.\n' \
+      "$current_step" >&2
+  fi
+  exit "$exit_status"
+}
+
+fetch() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL -o "$2" "$1"
+  else
+    wget -q -O "$2" "$1"
+  fi || die "cannot download $1"
+  # Region and captive-portal blocks can answer with an HTML page and status 200.
+  case "$(head -n 1 "$2")" in
+    '<'*) die "$1 returned a web page; use --proxy if this network needs one" ;;
+  esac
+}
+
+# sudo drops the proxy variables, which the installers' own downloads need.
+run_installer_as_root() {
+  sudo env DEBIAN_FRONTEND=noninteractive \
+    ${https_proxy:+"http_proxy=$https_proxy"} \
+    ${https_proxy:+"https_proxy=$https_proxy"} \
+    ${no_proxy:+"no_proxy=$no_proxy"} \
+    "$@"
+}
+
+# --- Both systems -----------------------------------------------------------
+
+set_proxy() {
+  if ! cmp -s "$work_dir/dotfiles-proxy-system" "$PROXY_SYSTEM_PROGRAM"; then
+    begin_change 'installing the root part of dotfiles-proxy'
+    sh "$work_dir/dotfiles-proxy" --install
+  fi
+  [ -n "$proxy" ] || return 0
+  if ! sh "$work_dir/dotfiles-proxy" --check "$proxy"; then
+    begin_change "setting it to $proxy"
+    sh "$work_dir/dotfiles-proxy" "$proxy"
+  fi
+  . "$HOME/.config/dotfiles/proxy.sh"
+}
+
+allow_key() {
+  ssh_dir=$HOME/.ssh
+  authorized_keys=$ssh_dir/authorized_keys
+  if [ -f "$authorized_keys" ] && grep -qxF -- "$authorized_key" "$authorized_keys"; then
+    return 0
+  fi
+  begin_change 'adding the key'
+  (
+    umask 077
+    mkdir -p "$ssh_dir"
+    # The last line may have no newline, which would join the two keys.
+    if [ -s "$authorized_keys" ] && [ -n "$(tail -c 1 "$authorized_keys")" ]; then
+      printf '\n' >>"$authorized_keys"
+    fi
+    printf '%s\n' "$authorized_key" >>"$authorized_keys"
+  )
+}
+
+tailscale_cli=
+tailscale_is_app=false
+find_tailscale() {
+  if $is_macos && [ -d "$MACOS_TAILSCALE_APP" ]; then
+    tailscale_cli=$MACOS_TAILSCALE_APP/Contents/MacOS/Tailscale
+    tailscale_is_app=true
+  else
+    tailscale_cli=$(command -v tailscale || true)
+  fi
+}
+
+# The app refuses root; the daemon wants it.
+change_tailscale() {
+  if $tailscale_is_app; then
+    "$tailscale_cli" "$@"
+  else
+    sudo "$tailscale_cli" "$@"
+  fi
+}
+
+tailscale_answers() {
+  "$tailscale_cli" status --json --peers=false >/dev/null 2>&1
+}
+
+tailscale_field() {
+  "$tailscale_cli" status --json --peers=false 2>/dev/null |
+    sed -n "s/^ *\"$1\": \"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+tailnet_name_is_right() {
+  tailnet_name=$(tailscale_field DNSName)
+  [ "${tailnet_name%%.*}" = "$name" ]
+}
+
+wait_for() {
+  waited_seconds=0
+  until "$@"; do
+    [ "$waited_seconds" -lt "$TAILSCALE_WAIT_SECONDS" ] || return 1
+    sleep 1
+    waited_seconds=$((waited_seconds + 1))
+  done
+}
+
+join_tailnet() {
+  if [ "$(tailscale_field BackendState)" != Running ]; then
+    begin_change 'joining; open the link below in any browser to sign in'
+    if $is_macos; then
+      change_tailscale up
+    else
+      change_tailscale up --operator="$user"
+    fi
+  elif ! $is_macos && ! tailscale_operator_is_set; then
+    begin_change "letting $user use tailscale without sudo"
+    change_tailscale set --operator="$user"
+  fi
+
+  tailnet_name_is_right && return 0
+  begin_change "asking for the name $name"
+  change_tailscale set --hostname="$name"
+  wait_for tailnet_name_is_right ||
+    die "the tailnet calls this computer \"${tailnet_name%%.*}\", not \"$name\". If an older computer holds that name, remove it at https://login.tailscale.com/admin/machines"
+}
+
+# --- macOS ------------------------------------------------------------------
+
+macos_set_hostname() {
+  for name_kind in ComputerName HostName LocalHostName; do
+    [ "$(scutil --get "$name_kind" 2>/dev/null || true)" != "$name" ] || continue
+    begin_change "$name_kind is now $name"
+    sudo scutil --set "$name_kind" "$name"
+  done
+}
+
+# launchctl, because `systemsetup -setremotelogin` needs Full Disk Access.
+macos_start_service() {
+  service=$1
+  plist=/System/Library/LaunchDaemons/$2
+  access_group=$3
+  port=$4
+  settings_name=$5
+  if ! launchctl print "system/$service" >/dev/null 2>&1; then
+    begin_change "turning on $settings_name"
+    # The port below is the proof; launchctl also fails on harmless things.
+    sudo launchctl enable "system/$service" || :
+    sudo launchctl bootstrap system "$plist" || :
+  fi
+  # Without the group everyone may log in; with it only its members may.
+  if dscl . -read "/Groups/$access_group" >/dev/null 2>&1 &&
+    ! dseditgroup -o checkmember -m "$user" "$access_group" >/dev/null 2>&1; then
+    begin_change "allowing $user to use $settings_name"
+    sudo dseditgroup -o edit -a "$user" -t user "$access_group"
+  fi
+  nc -z -w "$PORT_TIMEOUT_SECONDS" 127.0.0.1 "$port" >/dev/null 2>&1 ||
+    die "port $port does not answer; turn on $settings_name in System Settings > General > Sharing"
+}
+
+macos_start_ssh() {
+  macos_start_service com.openssh.sshd ssh.plist com.apple.access_ssh \
+    "$SSH_PORT" 'Remote Login'
+}
+
+macos_start_screen_sharing() {
+  macos_start_service com.apple.screensharing com.apple.screensharing.plist \
+    com.apple.access_screensharing "$SCREEN_SHARING_PORT" 'Screen Sharing'
+}
+
+# softwareupdate fetches the Command Line Tools and only knows this setting.
+set_macos_system_proxy_state() {
+  networksetup -listallnetworkservices | sed -e 1d -e '/^\*/d' >"$work_dir/services"
+  while IFS= read -r network_service; do
+    if [ "$1" = on ]; then
+      authority=${proxy#http://}
+      sudo networksetup -setwebproxy "$network_service" \
+        "${authority%:*}" "${authority#*:}" </dev/null
+      sudo networksetup -setsecurewebproxy "$network_service" \
+        "${authority%:*}" "${authority#*:}" </dev/null
+    else
+      sudo networksetup -setwebproxystate "$network_service" off </dev/null
+      sudo networksetup -setsecurewebproxystate "$network_service" off </dev/null
+    fi
+  done <"$work_dir/services"
+}
+
+macos_has_system_proxy() {
+  scutil --proxy | grep -Eq '(HTTPSEnable|ProxyAutoConfigEnable) : 1'
+}
+
+macos_install_homebrew() {
+  if ! command -v brew >/dev/null 2>&1; then
+    begin_change 'installing Homebrew and the Command Line Tools; this takes minutes'
+    fetch "$HOMEBREW_INSTALLER_URL" "$work_dir/homebrew.sh"
+    if [ -n "$proxy" ] && [ "$proxy" != off ] && ! macos_has_system_proxy; then
+      system_proxy_is_temporary=true
+      set_macos_system_proxy_state on
+    fi
+    # No stdin, or a failed install asks for a click in a window.
+    NONINTERACTIVE=1 /bin/bash "$work_dir/homebrew.sh" </dev/null
+    if $system_proxy_is_temporary; then
+      set_macos_system_proxy_state off
+      system_proxy_is_temporary=false
+    fi
+  fi
+  xcode-select -p >/dev/null 2>&1 ||
+    die 'the Command Line Tools are missing; run: xcode-select --install'
+}
+
+macos_install_tailscale() {
+  find_tailscale
+  if $tailscale_is_app; then
+    tailscale_answers && return 0
+    begin_change 'opening the Tailscale app'
+    open -a "$MACOS_TAILSCALE_APP"
+    wait_for tailscale_answers ||
+      die 'the Tailscale app does not answer; finish its setup on the screen'
+    return 0
+  fi
+
+  if [ -n "$tailscale_cli" ] && tailscale_answers; then
+    return 0
+  fi
+  if [ -z "$tailscale_cli" ]; then
+    begin_change 'installing Tailscale with Homebrew'
+    # Without this brew can throw away the sudo password typed above.
+    HOMEBREW_NO_SUDO=1 HOMEBREW_NO_ASK=1 brew install --formula tailscale
+    find_tailscale
+  fi
+  begin_change 'starting the Tailscale daemon'
+  sudo "$(command -v brew)" services start tailscale
+  wait_for tailscale_answers || die 'the Tailscale daemon does not answer'
+}
+
+macos_use_zsh() {
+  case "$(dscl . -read "/Users/$user" UserShell)" in
+    */zsh) return 0 ;;
+  esac
+  begin_change 'changing it to zsh'
+  sudo chsh -s /bin/zsh "$user"
+}
+
+# --- Linux ------------------------------------------------------------------
+
+linux_set_hostname() {
+  if [ "$(hostnamectl --static)" != "$name" ]; then
+    begin_change "it is now $name"
+    sudo hostnamectl set-hostname "$name"
+  fi
+  # sudo complains on every call when its own host name does not resolve.
+  hosts_file=$SYSTEM_ROOT/etc/hosts
+  if ! awk -v name="$name" '
+    $1 == "127.0.1.1" { for (i = 2; i <= NF; i++) if ($i == name) found = 1 }
+    END { exit !found }
+  ' "$hosts_file"; then
+    begin_change "adding it to $hosts_file"
+    awk -v name="$name" '
+      $1 == "127.0.1.1" && !done { $1 = $1 "\t" name; done = 1 }
+      { print }
+      END { if (!done) print "127.0.1.1\t" name }
+    ' "$hosts_file" >"$work_dir/hosts"
+    sudo cp "$work_dir/hosts" "$hosts_file"
+  fi
+}
+
+install_apt_packages() {
+  DOTFILES_LINUX_PACKAGE_MANAGER=apt
+  export DOTFILES_LINUX_PACKAGE_MANAGER
+  missing=$(sh "$work_dir/dotfiles-linux-packages" check "$@") && return 0
+  begin_change "$(printf '%s' "$missing" | tr '\n' ',')"
+  sh "$work_dir/dotfiles-linux-packages" install "$@"
+}
+
+linux_start_ssh() {
+  printf 'openssh-server -\n' >"$work_dir/ssh-packages"
+  install_apt_packages "$work_dir/ssh-packages"
+  # Ubuntu starts sshd through the socket, Debian through the service.
+  if systemctl is-active --quiet ssh.socket ||
+    systemctl is-active --quiet ssh.service; then
+    return 0
+  fi
+  begin_change 'starting it'
+  sudo systemctl enable --now ssh.service
+}
+
+tailscale_operator_is_set() {
+  "$tailscale_cli" debug prefs 2>/dev/null | grep -qF "\"OperatorUser\": \"$user\""
+}
+
+linux_install_tailscale() {
+  find_tailscale
+  if [ -z "$tailscale_cli" ]; then
+    begin_change 'installing it'
+    fetch "$TAILSCALE_INSTALLER_URL" "$work_dir/tailscale.sh"
+    run_installer_as_root sh "$work_dir/tailscale.sh"
+    find_tailscale
+  fi
+  tailscale_answers && return 0
+  begin_change 'starting it'
+  sudo systemctl enable --now tailscaled.service
+  wait_for tailscale_answers || die 'the Tailscale daemon does not answer'
+}
+
+linux_install_packages() {
+  printf 'earlyoom -\n' >"$work_dir/extra-packages"
+  command -v docker >/dev/null 2>&1 ||
+    printf 'docker.io -\ndocker-buildx -\n' >>"$work_dir/extra-packages"
+  fetch "$RAW_URL/Linuxfile" "$work_dir/Linuxfile"
+  install_apt_packages "$work_dir/Linuxfile" "$work_dir/extra-packages"
+}
+
+linux_link_users_directory() {
+  users_link=$SYSTEM_ROOT/Users/$user
+  [ "$(readlink "$users_link" 2>/dev/null || true)" != "$HOME" ] || return 0
+  if [ -e "$users_link" ] || [ -L "$users_link" ]; then
+    die "$users_link exists and is not a link to $HOME"
+  fi
+  begin_change "linking $users_link to $HOME"
+  sudo mkdir -p "$SYSTEM_ROOT/Users"
+  sudo ln -s "$HOME" "$users_link"
+}
+
+linux_configure_earlyoom() {
+  earlyoom_file=$SYSTEM_ROOT/etc/default/earlyoom
+  earlyoom_settings="EARLYOOM_ARGS=\"-m 5 -s 10 -r 3600 --avoid '^($EARLYOOM_PROTECTED$extra_protected)\$'\""
+  if [ "$(cat "$earlyoom_file" 2>/dev/null)" != "$earlyoom_settings" ]; then
+    begin_change "writing $earlyoom_file"
+    printf '%s\n' "$earlyoom_settings" >"$work_dir/earlyoom"
+    # Stopped first, so an interrupted run finds it stopped and starts it.
+    sudo systemctl stop earlyoom.service
+    sudo cp "$work_dir/earlyoom" "$earlyoom_file"
+  fi
+  systemctl is-active --quiet earlyoom.service && return 0
+  begin_change 'starting it'
+  sudo systemctl enable --now earlyoom.service
+}
+
+linux_allow_docker() {
+  case " $(id -nG "$user") " in
+    *' docker '*) return 0 ;;
+  esac
+  begin_change "adding $user to the docker group"
+  sudo usermod -aG docker "$user"
+}
+
+linux_prepare_login() {
+  login_shell=$(getent passwd "$user" | cut -d: -f7)
+  if [ "${login_shell##*/}" != zsh ]; then
+    begin_change 'changing the login shell to zsh'
+    sudo usermod -s "$(command -v zsh)" "$user"
+  fi
+  if [ ! -e "$SYSTEM_ROOT/var/lib/systemd/linger/$user" ]; then
+    begin_change "keeping $user's services running without a login"
+    sudo loginctl enable-linger "$user"
+  fi
+}
+
+# --- Arguments and order ----------------------------------------------------
+
+parse_arguments() {
+  name=
+  user=
+  authorized_key=
+  proxy=
+  extra_protected=
+  wants_screen_sharing=false
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --screen-sharing)
+        wants_screen_sharing=true
+        shift
+        continue
+        ;;
+    esac
+    [ "$#" -ge 2 ] || die "missing value or unknown option: $1"
+    case "$1" in
+      --name) name=$2 ;;
+      --user) user=$2 ;;
+      --authorized-key) authorized_key=$2 ;;
+      --proxy) proxy=$2 ;;
+      --protect-process)
+        case "$2" in
+          '' | *[!A-Za-z0-9_-]*) die "not a process name: $2" ;;
+        esac
+        extra_protected="$extra_protected|$2"
+        ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift 2
+  done
+
+  case "$name" in
+    '' | -* | *- | *[!a-z0-9-]*)
+      die '--name must be lowercase letters, digits, and inner hyphens'
+      ;;
+  esac
+  [ "${#name}" -le "$MAX_HOSTNAME_LENGTH" ] || die '--name is too long'
+  [ -n "$user" ] || die '--user is required'
+  case "$authorized_key" in
+    *'
+'*) die '--authorized-key must be one line' ;;
+    'ssh-'*' '?* | 'ecdsa-'*' '?* | 'sk-'*' '?* | *' ssh-'*' '?*) ;;
+    *) die '--authorized-key must be a public key line' ;;
+  esac
+}
+
+check_computer() {
+  [ "$(id -un)" = "$user" ] ||
+    die "this account is \"$(id -un)\", but it must be \"$user\"; log in as $user"
+  [ "$(id -u)" -ne 0 ] || die 'run this as the normal user, not root'
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64) is_macos=true ;;
+    Linux:x86_64)
+      is_macos=false
+      command -v apt-get >/dev/null 2>&1 ||
+        die 'only Linux systems with apt are supported'
+      ;;
+    Darwin:*) die 'Intel Macs are not supported' ;;
+    Linux:*) die "Linux on $(uname -m) is not supported, only x86_64" ;;
+    *) die "$(uname -s) is not supported" ;;
+  esac
+  command -v sudo >/dev/null 2>&1 || die 'sudo is required'
+}
+
+main() {
+  parse_arguments "$@"
+  check_computer
+  # A terminal that never loaded a shell profile lacks these on macOS.
+  PATH=$PATH:/opt/homebrew/bin:/usr/local/bin
+  export PATH
+
+  trap on_exit EXIT
+  trap 'exit 130' HUP INT TERM
+  work_dir=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-first-step.XXXXXX")
+
+  step 'Download the other parts'
+  if [ -n "$proxy" ] && [ "$proxy" != off ]; then
+    http_proxy=$proxy
+    https_proxy=$proxy
+    export http_proxy https_proxy
+  fi
+  for part in dotfiles-proxy dotfiles-proxy-system dotfiles-linux-packages; do
+    fetch "$RAW_URL/bin/$part" "$work_dir/$part"
+  done
+  [ -z "$proxy" ] ||
+    sh "$work_dir/dotfiles-proxy-system" --print "$proxy" >/dev/null
+
+  step 'Ask for the password of this computer, once'
+  sudo -v
+  # Signing in to Tailscale can take longer than sudo remembers the password.
+  (while sleep "$SUDO_REFRESH_SECONDS"; do sudo -n -v || exit; done) \
+    </dev/null >/dev/null 2>&1 &
+  sudo_refresher=$!
+  ! $is_macos || caffeinate -ims -w $$ &
+
+  step 'Proxy'
+  set_proxy
+  step 'Host name'
+  if $is_macos; then macos_set_hostname; else linux_set_hostname; fi
+  step 'ssh'
+  if $is_macos; then macos_start_ssh; else linux_start_ssh; fi
+  step 'ssh key'
+  allow_key
+
+  if $is_macos; then
+    if $wants_screen_sharing; then
+      step 'Screen Sharing'
+      macos_start_screen_sharing
+    fi
+    step 'Homebrew'
+    macos_install_homebrew
+    step 'Tailscale'
+    macos_install_tailscale
+    join_tailnet
+    step 'Login shell'
+    macos_use_zsh
+  else
+    step 'Tailscale'
+    linux_install_tailscale
+    join_tailnet
+    step 'Packages'
+    linux_install_packages
+    step 'Home directory under /Users'
+    linux_link_users_directory
+    step 'earlyoom'
+    linux_configure_earlyoom
+    step 'Docker'
+    linux_allow_docker
+    step 'Login'
+    linux_prepare_login
+  fi
+
+  step 'Finish'
+  if [ ! -f "$DONE_FILE" ]; then
+    mkdir -p "$(dirname -- "$DONE_FILE")"
+    : >"$DONE_FILE"
+  fi
+  printf '%s is ready for ssh.\n' "$name"
+  if $is_macos && $wants_screen_sharing; then
+    # Since macOS 12.1 only the switch itself grants control, and whether it
+    # has been used cannot be read without Full Disk Access.
+    cat <<'NOTE'
+
+Screen Sharing is on, but macOS lets others control this Mac only after a
+person has used the switch. If that has not been done yet:
+  System Settings > General > Sharing > Screen Sharing: turn it off, then on,
+  and type the password of this Mac. Once is enough.
+NOTE
+  fi
+}
+
+main "$@"

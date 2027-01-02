@@ -455,6 +455,18 @@ grep -Fqx \
 rmdir "$test_tmp/home/dotfiles-local"
 pass 'local dotfiles take precedence over repository links'
 
+proxy_stub=$(sed -n "s/^ZSHENV_STUB='\(.*\)'$/\1/p" "$repo_root/bin/dotfiles-proxy")
+[ -n "$proxy_stub" ] || fail 'dotfiles-proxy must name its ~/.zshenv line'
+printf '%s\n' "$proxy_stub" >"$test_tmp/home/.zshenv"
+run_bootstrap --only links >/dev/null
+[ ! -e "$test_tmp/home/.zshenv" ] ||
+  fail 'links must clear the line dotfiles-proxy left for the linked zshenv'
+printf '%s\nexport MINE=1\n' "$proxy_stub" >"$test_tmp/home/.zshenv"
+run_bootstrap --only links >/dev/null
+[ -f "$test_tmp/home/.zshenv" ] || fail 'links must keep a ~/.zshenv someone edited'
+rm "$test_tmp/home/.zshenv"
+pass 'links replace only the zshenv line that dotfiles-proxy wrote'
+
 # The scenario needs rcup off the system PATH, where Linux packages put it.
 if [ -x /usr/bin/rcup ] || [ -x /bin/rcup ]; then
   skip 'rcup is on the system PATH, so the Homebrew prefix lookup is unused'

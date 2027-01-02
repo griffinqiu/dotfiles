@@ -11,6 +11,8 @@ CLAUDE_INSTALLER_URL=https://claude.ai/install.sh
 CODEX_INSTALLER_URL=https://chatgpt.com/codex/install.sh
 AGY_INSTALLER_URL=https://antigravity.google/cli/install.sh
 MISE_INSTALLER_URL=https://mise.run
+# What dotfiles-proxy writes while ~/.zshenv is not linked yet.
+PROXY_ZSHENV_STUB='. "$HOME/.config/dotfiles/proxy.sh" # dotfiles-proxy, until dotfiles links ~/.zshenv'
 
 usage() {
   cat <<'EOF'
@@ -648,6 +650,12 @@ if $run_links; then
     'root Codex instructions' "$HOME/.AGENTS.md" "$repo_root/AGENTS.md"
   $cleanup_agrc && remove_retired_link \
     'ag configuration' "$HOME/.agrc" "$repo_root/agrc"
+
+  # rcup asks before replacing a regular file, and nobody may be there to answer.
+  if [ -f "$HOME/.zshenv" ] && [ ! -L "$HOME/.zshenv" ] &&
+    [ "$(cat "$HOME/.zshenv")" = "$PROXY_ZSHENV_STUB" ]; then
+    rm -f "$HOME/.zshenv"
+  fi
 
   printf 'Linking dotfiles with rcm ...\n'
   if [ -d "$HOME/dotfiles-local" ]; then

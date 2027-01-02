@@ -1,0 +1,180 @@
+#!/bin/sh
+
+# A sudoers rule lets its user run the root-owned copy without a password, so
+# it validates its only argument and takes nothing else from the caller.
+set -efu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+LC_ALL=C
+export PATH LC_ALL
+umask 022
+
+SYSTEM_ROOT=
+DIRECT_HOSTS=localhost,127.0.0.1,127.0.0.0/8,::1,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,fd7a:115c:a1e0::/48,.ts.net
+MAX_PORT=65535
+
+APT_PROXY_FILE=/etc/apt/apt.conf.d/95dotfiles-proxy
+DOCKER_PROXY_FILE=/etc/systemd/system/docker.service.d/dotfiles-proxy.conf
+TAILSCALED_PROXY_FILE=/etc/systemd/system/tailscaled.service.d/dotfiles-proxy.conf
+# tailscaled outside the app reads this file itself on macOS.
+MACOS_TAILSCALED_PROXY_FILE=/etc/tailscale/tailscaled-env.txt
+MACOS_TAILSCALED_SERVICE=homebrew.mxcl.tailscale
+
+usage() {
+  cat <<'USAGE'
+Usage: dotfiles-proxy-system URL|off
+       dotfiles-proxy-system --check URL|off
+       dotfiles-proxy-system --print URL|off
+
+The part of dotfiles-proxy that needs root: apt, the Docker daemon, and the
+Tailscale daemon. URL is http://host:port.
+
+  --check  Exit 1 if applying the value would change anything.
+  --print  Print the proxy variables for the value; prints nothing for off.
+USAGE
+}
+
+die() {
+  printf 'dotfiles-proxy-system: %s\n' "$*" >&2
+  exit 2
+}
+
+validate_proxy() {
+  [ "$1" != off ] || return 0
+  invalid="proxy must be http://host:port or off, got: $1"
+  case "$1" in
+    http://*) ;;
+    *) die "$invalid" ;;
+  esac
+  authority=${1#http://}
+  case "$authority" in
+    *[!A-Za-z0-9.:-]* | *:*:* | [.-]* | *..* | *[.-]:*) die "$invalid" ;;
+    ?*:?*) ;;
+    *) die "$invalid" ;;
+  esac
+  port=${authority#*:}
+  case "$port" in
+    *[!0-9]* | 0* | ??????*) die "$invalid" ;;
+  esac
+  [ "$port" -le "$MAX_PORT" ] || die "$invalid"
+}
+
+print_variables() {
+  [ "$1" != off ] || return 0
+  printf '%s\n' \
+    "http_proxy=$1" "https_proxy=$1" "no_proxy=$DIRECT_HOSTS" \
+    "HTTP_PROXY=$1" "HTTPS_PROXY=$1" "NO_PROXY=$DIRECT_HOSTS"
+}
+
+print_apt_settings() {
+  [ "$1" != off ] || return 0
+  printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\n' "$1" "$1"
+}
+
+print_systemd_settings() {
+  [ "$1" != off ] || return 0
+  printf '[Service]\n'
+  print_variables "$1" | sed 's/.*/Environment="&"/'
+}
+
+restart_if_running() {
+  case "$1" in
+    "$MACOS_TAILSCALED_SERVICE")
+      if launchctl print "system/$1" >/dev/null 2>&1; then
+        launchctl kickstart -k "system/$1"
+      fi
+      ;;
+    *)
+      systemctl daemon-reload
+      if systemctl is-active --quiet "$1"; then
+        systemctl restart "$1"
+      fi
+      ;;
+  esac
+}
+
+file_is_settled() {
+  [ ! -e "$1.restart-needed" ] || return 1
+  if [ -n "$2" ]; then
+    [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]
+  else
+    [ ! -e "$1" ]
+  fi
+}
+
+# An empty CONTENT removes the file. SERVICE is empty when nothing holds the
+# old value in memory.
+settle_file() {
+  settled_file=$SYSTEM_ROOT$1
+  content=$2
+  service=$3
+  file_is_settled "$settled_file" "$content" && return 0
+  if $check_only; then
+    is_settled=false
+    return 0
+  fi
+
+  settled_dir=$(dirname -- "$settled_file")
+  mkdir -p "$settled_dir"
+  # Outlives an interrupted run, so the next one still restarts the service.
+  [ -z "$service" ] || : >"$settled_file.restart-needed"
+  if [ -n "$content" ]; then
+    printf '%s\n' "$content" >"$settled_file.new"
+    mv -f "$settled_file.new" "$settled_file"
+  else
+    rm -f "$settled_file"
+  fi
+  if [ -n "$service" ]; then
+    restart_if_running "$service"
+    rm -f "$settled_file.restart-needed"
+  fi
+  [ -n "$content" ] || rmdir "$settled_dir" 2>/dev/null || :
+  printf 'Updated %s\n' "$settled_file"
+}
+
+check_only=false
+print_only=false
+case "${1:-}" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  --check)
+    check_only=true
+    shift
+    ;;
+  --print)
+    print_only=true
+    shift
+    ;;
+esac
+[ "$#" -eq 1 ] || {
+  usage >&2
+  exit 2
+}
+proxy=$1
+validate_proxy "$proxy"
+
+if $print_only; then
+  print_variables "$proxy"
+  exit 0
+fi
+
+# Restarting tailscaled can drop the ssh session this runs in.
+trap '' HUP
+is_settled=true
+case "$(uname -s)" in
+  Darwin)
+    settle_file "$MACOS_TAILSCALED_PROXY_FILE" "$(print_variables "$proxy")" \
+      "$MACOS_TAILSCALED_SERVICE"
+    ;;
+  Linux)
+    [ ! -d "$SYSTEM_ROOT/etc/apt" ] ||
+      settle_file "$APT_PROXY_FILE" "$(print_apt_settings "$proxy")" ''
+    settle_file "$DOCKER_PROXY_FILE" "$(print_systemd_settings "$proxy")" \
+      docker.service
+    settle_file "$TAILSCALED_PROXY_FILE" "$(print_systemd_settings "$proxy")" \
+      tailscaled.service
+    ;;
+  *) die 'only macOS and Linux are supported' ;;
+esac
+$is_settled
