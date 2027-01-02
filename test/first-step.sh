@@ -287,24 +287,48 @@ case "$*" in
     printf 'AC Power:\n displaysleep         10\n sleep                %s\n' \
       "$(cat "$TEST_STATE/ac-sleep" 2>/dev/null || printf 1)"
     ;;
-  -g)
-    printf 'System-wide power settings:\n SleepDisabled\t\t%s\nCurrently in use:\n sleep 1\n' \
-      "$(cat "$TEST_STATE/sleep-disabled" 2>/dev/null || printf 0)"
-    ;;
   '-g pslog') printf "pmset is in logging mode now.\nNow drawing from 'some Power'\n" ;;
   '-a disablesleep '[01])
-    printf '%s' "$3" >"$TEST_STATE/sleep-disabled"
+    # The kernel hears of it from powerd, which takes as long as the test says.
+    printf '%s' "$3" >"$TEST_STATE/asked-of-powerd"
+    [ "$(cat "$TEST_STATE/powerd-delay")" != 0 ] || mv "$TEST_STATE/asked-of-powerd" "$TEST_STATE/sleep-disabled"
     printf 'pmset %s\n' "$*" >>"$TEST_STATE/log"
     ;;
-  sleepnow) printf 'pmset sleepnow\n' >>"$TEST_STATE/log" ;;
+  sleepnow)
+    printf 'pmset sleepnow\n' >>"$TEST_STATE/log"
+    refusals=$(cat "$TEST_STATE/sleep-refusals")
+    if [ "$(cat "$TEST_STATE/sleep-disabled")" = 1 ] || [ "$refusals" != 0 ]; then
+      printf '%s' "$((refusals - 1))" >"$TEST_STATE/sleep-refusals"
+      exit 0
+    fi
+    printf 'asleep once\n' >"$TEST_STATE/last-sleep"
+    ;;
   '-c sleep 0') printf '0' >"$TEST_STATE/ac-sleep" ;;
   *) exit 64 ;;
 esac
 FAKE
 write_fake ioreg <<'FAKE'
 #!/bin/sh
-printf '      "AppleClamshellCausesSleep" = %s\n      "AppleClamshellState" = %s\n' \
-  "$(cat "$TEST_STATE/lid-causes-sleep" 2>/dev/null || printf Yes)" "$(cat "$TEST_STATE/lid-is-closed")"
+[ "$*" = '-r -c IOPMrootDomain -d 1' ] || exit 64
+case "$(cat "$TEST_STATE/sleep-disabled")" in 1) disabled=Yes ;; *) disabled=No ;; esac
+printf '      "AppleClamshellCausesSleep" = No\n      "AppleClamshellState" = %s\n      "SleepDisabled" = %s\n' \
+  "$(cat "$TEST_STATE/lid-is-closed")" "$disabled"
+FAKE
+write_fake sysctl <<'FAKE'
+#!/bin/sh
+[ "$*" = '-n kern.sleeptime' ] || exit 64
+cat "$TEST_STATE/last-sleep"
+FAKE
+# A second passes: powerd gets to what it was asked, and someone may touch the Mac.
+write_fake sleep <<'FAKE'
+#!/bin/sh
+[ -e "$TEST_STATE/powerd-delay" ] || exec /bin/sleep "$@"
+delay=$(($(cat "$TEST_STATE/powerd-delay") - $1))
+printf '%s' "$delay" >"$TEST_STATE/powerd-delay"
+if [ "$delay" -le 0 ] && [ -e "$TEST_STATE/asked-of-powerd" ]; then
+  mv "$TEST_STATE/asked-of-powerd" "$TEST_STATE/sleep-disabled"
+fi
+[ ! -e "$TEST_STATE/meanwhile" ] || . "$TEST_STATE/meanwhile"
 FAKE
 write_fake open <<'FAKE'
 #!/bin/sh
@@ -549,23 +573,46 @@ pass 'a changed or stopped daemon is replaced and started'
 # Runs the program as launchd reads it from the plist.
 awake_program=$(sed -e '1,/<string>-c</d' -e '/^<\/string>/,$d' "$awake_plist" |
   sed -e 1d -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
+# A test may set these for the next change of power.
+powerd_delay=0
+sleep_refusals=0
+meanwhile=
 expect_power_change() {
   printf '%s' "$1" >"$TEST_STATE/power"
   printf '%s' "$2" >"$TEST_STATE/sleep-disabled"
   printf '%s' "$3" >"$TEST_STATE/lid-is-closed"
+  printf '%s' "$powerd_delay" >"$TEST_STATE/powerd-delay"
+  printf '%s' "$sleep_refusals" >"$TEST_STATE/sleep-refusals"
+  printf '%s' "$meanwhile" >"$TEST_STATE/meanwhile"
+  printf 'never\n' >"$TEST_STATE/last-sleep"
+  rm -f "$TEST_STATE/asked-of-powerd"
   : >"$log"
   TEST_STATE="$TEST_STATE" /bin/sh -c "$awake_program" || fail 'the daemon failed'
   [ "$(tr '\n' ';' <"$log")" = "$4" ] ||
     fail "on $1, disablesleep $2, lid closed $3: $(cat "$log")"
+  powerd_delay=0 sleep_refusals=0 meanwhile=
 }
 expect_power_change AC 0 Yes 'pmset -a disablesleep 1;'
 expect_power_change AC 1 Yes ''
 expect_power_change Battery 1 No 'pmset -a disablesleep 0;'
 expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;pmset sleepnow;'
 expect_power_change Battery 0 Yes ''
-printf 'No' >"$TEST_STATE/lid-causes-sleep"
-expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;'
 pass 'a MacBook stays awake on the adapter, and sleeps when unplugged with its lid closed'
+
+powerd_delay=3
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;pmset sleepnow;'
+[ "$(cat "$TEST_STATE/last-sleep")" = 'asleep once' ] || fail 'it must ask once the kernel allows sleep, not before'
+powerd_delay=3 meanwhile='printf No >"$TEST_STATE/lid-is-closed"'
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;'
+powerd_delay=3 meanwhile='printf AC >"$TEST_STATE/power"'
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;'
+sleep_refusals=1
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;pmset sleepnow;pmset sleepnow;'
+sleep_refusals=1 meanwhile='printf No >"$TEST_STATE/lid-is-closed"'
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;pmset sleepnow;'
+sleep_refusals=99
+expect_power_change Battery 1 Yes 'pmset -a disablesleep 0;pmset sleepnow;pmset sleepnow;pmset sleepnow;'
+pass 'an unplugged MacBook is put to sleep when the kernel allows it, tried again, and left alone once in use'
 
 new_machine used-mac Darwin arm64
 mkdir -p "$TEST_ROOT/Applications/Tailscale.app/Contents/MacOS" "$home/.ssh"

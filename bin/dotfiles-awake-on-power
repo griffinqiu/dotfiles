@@ -8,19 +8,53 @@ set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
+KERNEL_SECONDS=10
+SLEEP_ATTEMPTS=3
+FALL_ASLEEP_SECONDS=15
+
 is_on_adapter() {
   pmset -g batt | grep -q "^Now drawing from 'AC Power'"
 }
 
-sleep_is_disabled() {
-  pmset -g | grep -Eq '^[[:space:]]*SleepDisabled[[:space:]]+1$'
+kernel_says() {
+  ioreg -r -c IOPMrootDomain -d 1 | grep -q "^ *\"$1\" = Yes\$"
 }
 
-# The second value is No while macOS itself would stay awake with a closed lid.
-closed_lid_means_sleep() {
-  lid=$(ioreg -r -k AppleClamshellState -d 1)
-  case "$lid" in *'"AppleClamshellState" = Yes'*) ;; *) return 1 ;; esac
-  case "$lid" in *'"AppleClamshellCausesSleep" = Yes'*) ;; *) return 1 ;; esac
+# Not from `pmset -g`: that shows the setting, which the kernel gets to know
+# later, and until then it refuses to sleep.
+sleep_is_disabled() {
+  kernel_says SleepDisabled
+}
+
+# AppleClamshellCausesSleep next to it is not asked: it can stay No after the
+# adapter is gone, and the Mac would be left awake on battery.
+lid_is_closed() {
+  kernel_says AppleClamshellState
+}
+
+wait_until_sleep_is_allowed() {
+  seconds=0
+  while sleep_is_disabled && [ "$seconds" -lt "$KERNEL_SECONDS" ]; do
+    sleep 1
+    seconds=$((seconds + 1))
+  done
+}
+
+# macOS looks at the lid only when the adapter goes, which was too early.
+sleep_if_lid_is_closed() {
+  last_sleep=$(sysctl -n kern.sleeptime)
+  attempt=0
+  while [ "$attempt" -lt "$SLEEP_ATTEMPTS" ]; do
+    wait_until_sleep_is_allowed
+    # Any of these may have changed during the wait.
+    if is_on_adapter || ! lid_is_closed ||
+      [ "$(sysctl -n kern.sleeptime)" != "$last_sleep" ]; then
+      return
+    fi
+    pmset sleepnow
+    sleep "$FALL_ASLEEP_SECONDS"
+    attempt=$((attempt + 1))
+  done
 }
 
 follow_power_source() {
@@ -28,8 +62,7 @@ follow_power_source() {
     sleep_is_disabled || pmset -a disablesleep 1
   elif sleep_is_disabled; then
     pmset -a disablesleep 0 || return
-    # macOS looks at the lid only when the adapter goes, which was too early.
-    ! closed_lid_means_sleep || pmset sleepnow
+    sleep_if_lid_is_closed
   fi
 }
 
